@@ -1848,6 +1848,36 @@
         "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull", "mean", "max"] },
         "tooltip": { "mode": "multi" }
       }
+    },
+    {
+      "id": 206,
+      "type": "timeseries",
+      "title": "Pruning peer retries/s by outcome",
+      "description": "Rate of pruning-shaped responses retried on other non-archive upstreams (`routing.pruningPeerRetry`). `served` = a peer returned a usable response; `exhausted` = no peer could serve, and the client got the original response. Empty when the option is off. A high `exhausted` share means the pruned nodes have similar retention, so an archive upstream would help more.",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 191 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(ebeacon_pruning_peer_retry_total{network=~\"$network\"}[5m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 3,
+          "custom": { "drawStyle": "line", "fillOpacity": 18, "showPoints": "never", "stacking": { "mode": "normal" } }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "served" }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "exhausted" }, "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }] }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull", "mean", "max"] },
+        "tooltip": { "mode": "multi" }
+      }
     }
   ],
   "timepicker": {},
