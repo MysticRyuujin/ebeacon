@@ -1181,13 +1181,8 @@ func (n *Network) executeFS(ctx context.Context, r *http.Request, bodyBytes []by
 
 	ups = ensurePreferredUpstreamFirst(n.pool, ups, preferID, maxAttempts)
 
-	// archiveBiased tracks whether the current ups slice is already archive-only.
-	// Starts true if we proactively routed to archive (no further promotion needed),
-	// or flips true when a pruning-shaped 404 triggers mid-loop promotion.
-	archiveBiased := proactiveArchive
-	// triedByID dedupes upstreams across the pre-swap and post-swap portions of
-	// the attempt sequence so archive promotion doesn't retry an upstream we
-	// already exhausted (archive upstream that also appears in normal ordering).
+	// triedByID dedupes upstreams across the loop and retryPruned so a
+	// pruning retry does not hit an upstream this request already tried.
 	triedByID := make(map[string]struct{}, len(ups))
 
 	var lastErr error
@@ -1211,43 +1206,29 @@ func (n *Network) executeFS(ctx context.Context, r *http.Request, bodyBytes []by
 		attemptStarted := time.Now()
 		resp, tok, err := n.forward(ctx, u, r, bodyBytes)
 		if err == nil && resp.StatusCode < 500 {
-			// Pruning-shaped response on a historical target: if we have
-			// archive upstreams we haven't yet tried, promote and re-enter
-			// the loop with archive candidates filling the remaining attempt
-			// budget. Peek a bounded prefix of the body so we can recognize
-			// post-Fusaka HTTP 400 "insufficient data columns" custody errors
-			// as pruning-shaped; the peek is replayed to the client on the
-			// no-archive fallthrough.
+			// Pruning-shaped response on a historical target: retry it on
+			// untried archive upstreams and, when enabled, on peers. Peek a
+			// bounded prefix of the body so we can recognize post-Fusaka
+			// HTTP 400 "insufficient data columns" custody errors as
+			// pruning-shaped; the peek is replayed to the client when the
+			// response is returned.
 			peekedBody, peekErr := peekBodyForPruning(resp, target)
 			if peekErr != nil {
 				slog.Warn("peek body for pruning classification failed", "network", n.id, "upstream", u.ID, "err", peekErr)
 			}
-			if !archiveBiased && isPruningError(resp.StatusCode, peekedBody, target) {
-				if !n.pool.HasArchive() {
-					// Pruning-shaped 404 with no archive upstream configured.
-					// Surface this via a metric so operators can see the
-					// signal that adding an archive upstream would help,
-					// then return the 404 unchanged (no behavior change).
+			if !proactiveArchive && isPruningError(resp.StatusCode, peekedBody, target) {
+				if !n.pool.HasArchive() && !n.cfg.Routing.PruningPeerRetry {
 					metricPruningErrorNoArchive.WithLabelValues(n.id).Inc()
 					return wrapResponseBodyCancel(resp, timeoutCancel), u, tok, nil
 				}
-				remaining := max(maxAttempts-(i+1), 1)
-				archiveUps := n.pool.SelectForPathArchive(apiPath, remaining)
-				if len(archiveUps) > 0 {
-					resp.Body.Close() //nolint:errcheck
-					tok.Release()
-					u.RecordResponseStatus(resp.StatusCode)
-					metricArchivePromotion.WithLabelValues(n.id, archivePromotionOnError).Inc()
-					slog.Debug("promoting to archive upstreams after pruning-shaped 404", "network", n.id, "upstream", u.ID, "status", resp.StatusCode, "api_path", apiPath, "remaining_attempts", len(archiveUps))
-					ups = append(ups[:i+1], archiveUps...)
-					archiveBiased = true
-					lastErr = fmt.Errorf("HTTP %d (pruned)", resp.StatusCode)
-					continue
+				fallback := n.holdPruned(resp, u, tok)
+				budget := max(maxAttempts-(i+1), 1)
+				pResp, pU, pTok, pErr := n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, budget, i+1, fs.Retry, target)
+				if pErr != nil {
+					cancelTimeout()
+					return nil, nil, upstream.CBToken{}, pErr
 				}
-				// Archive upstreams exist but none selectable right now (all
-				// unhealthy / circuit-broken / already tried). Fall through to
-				// the normal success return with the body still open; the
-				// peeked prefix replays via the MultiReader.
+				return wrapResponseBodyCancel(pResp, timeoutCancel), pU, pTok, nil
 			}
 			return wrapResponseBodyCancel(resp, timeoutCancel), u, tok, nil
 		}
@@ -1382,17 +1363,33 @@ func (n *Network) executeHedgeFS(ctx context.Context, ups []*upstream.Upstream, 
 	hedgeTimer := time.NewTimer(hedge.Delay)
 	defer hedgeTimer.Stop()
 
+	// fireNext starts the next hedge at once when an attempt fails, so a fast
+	// failure does not make the client wait for the hedge delay.
+	fireNext := func() {
+		if fired >= maxFire || ctx.Err() != nil {
+			return
+		}
+		fire(ups[fired])
+		fired++
+		inflight++
+		if fired < maxFire {
+			hedgeTimer.Reset(hedge.Delay)
+		} else {
+			hedgeTimer.Stop()
+		}
+	}
+
 	var lastErr error
-	// pruningResp buffers the first pruning-shaped response so it doesn't win
+	// fallback holds the first pruning-shaped response so it doesn't win
 	// the hedge race ahead of a potentially-still-inflight 2xx from another
-	// upstream. If all hedged attempts complete without a real success, we
-	// promote to archive upstreams (sequential pass); only if archive also
-	// fails do we fall back to returning the buffered pruning response.
-	var pruningResp *result
-	// triedByID dedupes upstreams between hedge and the archive-promotion
-	// pass so a hedged upstream that also appears in the archive candidate
-	// set is not retried against itself.
+	// upstream. If all hedged attempts complete without a real success,
+	// retryPruned retries on archive upstreams and, when enabled, on peers.
+	var fallback *prunedFallback
+	fallbackIdx := -1
+	// triedByID dedupes upstreams between hedge and the retryPruned passes
+	// so a hedged upstream is not retried against itself.
 	triedByID := make(map[string]struct{}, maxFire)
+	retryOnPruned := n.pool.HasArchive() || n.cfg.Routing.PruningPeerRetry
 
 loop:
 	for inflight > 0 || fired < maxFire {
@@ -1408,34 +1405,36 @@ loop:
 				if peekErr != nil {
 					slog.Warn("peek hedge response for pruning classification failed", "network", n.id, "upstream", res.u.ID, "err", peekErr)
 				}
-				if !archiveBiased && n.pool.HasArchive() && isPruningError(res.resp.StatusCode, peeked, target) {
-					// Buffer the first pruning-shaped response; discard
+				pruned := !archiveBiased && isPruningError(res.resp.StatusCode, peeked, target)
+				if pruned && retryOnPruned {
+					fireNext()
+					// Hold the first pruning-shaped response; discard
 					// subsequent ones (they're shaped the same). Don't
 					// return yet — another hedged upstream may still yield
 					// a real 2xx.
-					if pruningResp == nil {
-						r := res
-						pruningResp = &r
-						triedByID[res.u.ID] = struct{}{}
+					triedByID[res.u.ID] = struct{}{}
+					if fallback == nil {
+						fallback = n.holdPruned(res.resp, res.u, res.tok)
+						fallbackIdx = res.idx
 					} else {
+						res.u.RecordResponseStatus(res.resp.StatusCode)
 						res.resp.Body.Close() //nolint:errcheck
-						triedByID[res.u.ID] = struct{}{}
 						res.tok.Release()
 					}
-					res.u.RecordResponseStatus(res.resp.StatusCode)
 					if inflight == 0 && fired >= maxFire {
 						break loop
 					}
 					continue
 				}
+				if pruned {
+					metricPruningErrorNoArchive.WithLabelValues(n.id).Inc()
+				}
 				// Real success (or a non-pruning 4xx) — cancel the rest and
 				// return. If we had a buffered pruning response, close it.
 				cancelAllExcept(res.idx)
 				drainResults(inflight)
-				if pruningResp != nil {
-					pruningResp.resp.Body.Close() //nolint:errcheck
-					pruningResp.tok.Release()
-					pruningResp = nil
+				if fallback != nil {
+					fallback.discard()
 				}
 				res.resp = wrapResponseBodyCancel(res.resp, cancels[res.idx])
 				return res.resp, res.u, res.tok, nil
@@ -1449,8 +1448,9 @@ loop:
 				}
 				continue
 			}
+			fireNext()
+			triedByID[res.u.ID] = struct{}{}
 			if errors.Is(res.err, upstream.ErrCircuitUnavailable) {
-				triedByID[res.u.ID] = struct{}{}
 				lastErr = res.err
 				if inflight == 0 && fired >= maxFire {
 					break loop
@@ -1458,138 +1458,222 @@ loop:
 				continue
 			}
 			if res.err != nil {
-				n.logFailure(r, bodyBytes, apiPath, res.u.ID, 0, nil, nil, res.err, res.duration, "hedged_attempt_failed", "", res.idx+1)
 				lastErr = res.err
 			} else {
-				failedBody, readErr := readAndFinalizeResponseBody(res.resp, n.maxResponseBytes)
 				lastErr = fmt.Errorf("HTTP %d", res.resp.StatusCode)
-				res.resp.Body.Close() //nolint:errcheck
-				n.logFailure(r, bodyBytes, apiPath, res.u.ID, res.resp.StatusCode, res.resp.Header, failedBody, readErr, res.duration, "hedged_attempt_failed", "", res.idx+1)
 			}
 			n.recordUpstreamFailure(res.u, res.tok, apiPath)
-			triedByID[res.u.ID] = struct{}{}
+			if res.err != nil {
+				n.logFailure(r, bodyBytes, apiPath, res.u.ID, 0, nil, nil, res.err, res.duration, "hedged_attempt_failed", "", res.idx+1)
+			} else {
+				// Read and log the failed body off the loop: a 5xx whose body
+				// stalls must not delay the other attempts. Canceling the
+				// attempt's context ends the read.
+				go func(res result) {
+					failedBody, readErr := readAndFinalizeResponseBody(res.resp, n.maxResponseBytes)
+					res.resp.Body.Close() //nolint:errcheck
+					n.logFailure(r, bodyBytes, apiPath, res.u.ID, res.resp.StatusCode, res.resp.Header, failedBody, readErr, res.duration, "hedged_attempt_failed", "", res.idx+1)
+				}(res)
+			}
 			if inflight == 0 && fired >= maxFire {
 				break loop
 			}
 
 		case <-hedgeTimer.C:
-			if fired < maxFire {
-				fire(ups[fired])
-				fired++
-				inflight++
-				if fired < maxFire {
-					hedgeTimer.Reset(hedge.Delay)
-				}
-			}
+			fireNext()
 
 		case <-ctx.Done():
 			cancelAll()
 			drainResults(inflight)
-			if pruningResp != nil {
-				pruningResp.resp.Body.Close() //nolint:errcheck
-				pruningResp.tok.Release()
+			if fallback != nil {
+				if resp, u, tok, err := n.takeForClient(ctx, fallback); err == nil {
+					return resp, u, tok, nil
+				}
 			}
 			return nil, nil, upstream.CBToken{}, ctx.Err()
 		}
 	}
 
-	// All hedges complete. If one was a pruning-shaped response, promote to
-	// archive upstreams in a sequential pass; if any succeed, return that
-	// response and discard the buffered pruning one. If archive promotion
-	// also fails (or no archive upstreams are selectable), return the
-	// buffered pruning response to the client unchanged.
-	if pruningResp != nil {
-		// Buffer the pruning body before cancelAll: canceling the request
-		// context that produced it closes its transport body asynchronously,
-		// which would turn the buffered 404 into a read-error 502.
-		pruneBody, pruneReadErr := readAndFinalizeResponseBody(pruningResp.resp, n.maxResponseBytes)
-		pruningResp.resp.Body.Close() //nolint:errcheck
-		// Settled only now that the body has been read: a pruning-shaped
-		// response is not an upstream fault, but a truncated one is, and
-		// crediting at buffer time would let it close a half-open circuit.
-		if pruneReadErr != nil {
-			pruningResp.tok.Failure()
-		} else {
-			pruningResp.tok.Success()
-		}
-		cancelAll()
-		maxArchiveAttempts := maxFire
-		maxArchiveAttempts = max(maxArchiveAttempts, fs.MaxAttempts())
-		// The sequential archive pass runs under the parent request ctx so
-		// the outer failsafe timeout continues to apply. If hedge consumed
-		// most of that budget racing two upstreams, the archive retry may
-		// not complete — callers see ctx-deadline. Acceptable tradeoff:
-		// keeps the client's overall deadline honored.
-		archiveResp, archiveU, archiveTok, archiveErr := n.promoteToArchive(ctx, apiPath, r, bodyBytes, triedByID, maxArchiveAttempts, target)
-		if archiveErr == nil && archiveResp != nil {
-			metricArchivePromotion.WithLabelValues(n.id, archivePromotionOnError).Inc()
-			slog.Debug("promoting hedge pruning result to archive upstream", "network", n.id, "api_path", apiPath, "archive_upstream", archiveU.ID)
-			return archiveResp, archiveU, archiveTok, nil
-		}
-		if archiveErr != nil {
-			slog.Debug("archive promotion after hedge pruning failed", "network", n.id, "api_path", apiPath, "err", archiveErr)
-		}
-		if pruneReadErr != nil {
-			return nil, nil, upstream.CBToken{}, fmt.Errorf("read hedge pruning response body: %w", pruneReadErr)
-		}
-		pruningResp.resp.Body = io.NopCloser(bytes.NewReader(pruneBody))
-		return pruningResp.resp, pruningResp.u, upstream.CBToken{}, nil
+	if fallback != nil {
+		// Keep the fallback's attempt context alive: canceling it would
+		// abort the body read that runs during the retries.
+		cancelAllExcept(fallbackIdx)
+		defer cancels[fallbackIdx]()
+		// The retry passes run under the parent request ctx so the outer
+		// failsafe timeout still applies. If hedge used most of that budget,
+		// the retries may not complete and the fallback is returned.
+		budget := max(fs.MaxAttempts()-fired, 1)
+		return n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, budget, fired, fs.Retry, target)
 	}
 
 	cancelAll()
 	return nil, nil, upstream.CBToken{}, fmt.Errorf("all hedged requests failed: %w", lastErr)
 }
 
-// promoteToArchive runs a sequential pass over the archive-capable upstreams
-// not already tried by the caller, returning the first successful (non-5xx,
-// non-pruning) response and its unsettled CBToken. Returns a nil response if
-// no archive upstreams are available or all fail. Caller is responsible for
-// closing any buffered non-archive response if this succeeds.
-func (n *Network) promoteToArchive(ctx context.Context, apiPath string, r *http.Request, bodyBytes []byte, triedByID map[string]struct{}, maxAttempts int, target HistoricalTarget) (*http.Response, *upstream.Upstream, upstream.CBToken, error) {
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-	archiveUps := n.pool.SelectForPathArchive(apiPath, maxAttempts)
-	if len(archiveUps) == 0 {
-		return nil, nil, upstream.CBToken{}, nil
-	}
-	var lastErr error
-	for _, u := range archiveUps {
-		if _, already := triedByID[u.ID]; already {
-			continue
+// prunedFallback holds a pruning-shaped response while eBeacon retries the
+// request elsewhere. A goroutine reads the body during the retries: reading
+// first would let a stalled body block the retries, and reading after would
+// fail once the failsafe deadline cancels the request.
+type prunedFallback struct {
+	resp *http.Response
+	u    *upstream.Upstream
+	tok  upstream.CBToken
+	orig io.ReadCloser
+	body []byte
+	err  error
+	done chan struct{}
+}
+
+func (n *Network) holdPruned(resp *http.Response, u *upstream.Upstream, tok upstream.CBToken) *prunedFallback {
+	f := &prunedFallback{resp: resp, u: u, tok: tok, orig: resp.Body, done: make(chan struct{})}
+	go func() {
+		defer close(f.done)
+		f.body, f.err = readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+	}()
+	return f
+}
+
+// discard drops the fallback because another response serves the request.
+// It closes the body only after the read ends: a gzip body cannot be closed
+// during a Read. Canceling the fallback's request context ends a stalled read.
+func (f *prunedFallback) discard() {
+	go func() {
+		<-f.done
+		f.orig.Close() //nolint:errcheck
+		f.tok.Release()
+		f.u.RecordResponseStatus(f.resp.StatusCode)
+	}()
+}
+
+// take returns the buffered fallback. A read error is an upstream fault
+// unless the client canceled the request.
+func (f *prunedFallback) take(ctx context.Context) (*http.Response, error) {
+	<-f.done
+	f.orig.Close() //nolint:errcheck
+	if f.err != nil {
+		if isClientCancel(ctx, f.err) {
+			f.tok.Release()
+		} else {
+			f.tok.Failure()
 		}
+		return nil, fmt.Errorf("read pruning response body: %w", f.err)
+	}
+	f.tok.Success()
+	f.resp.Body = io.NopCloser(bytes.NewReader(f.body))
+	return f.resp, nil
+}
+
+// takeForClient returns the fallback as the request result. Its token is
+// settled in take, so the caller gets a zero token.
+func (n *Network) takeForClient(ctx context.Context, f *prunedFallback) (*http.Response, *upstream.Upstream, upstream.CBToken, error) {
+	resp, err := f.take(ctx)
+	if err != nil {
+		return nil, nil, upstream.CBToken{}, err
+	}
+	if !n.pool.HasArchive() {
+		metricPruningErrorNoArchive.WithLabelValues(n.id).Inc()
+	}
+	return resp, f.u, upstream.CBToken{}, nil
+}
+
+// retryPruned retries a pruning-shaped response on untried archive
+// upstreams, then on untried non-archive peers when routing.pruningPeerRetry
+// is set. Both passes share budget. attempt is the number of attempts this
+// request already made; it drives the retry backoff. When nothing serves, the
+// client gets the fallback.
+func (n *Network) retryPruned(ctx context.Context, f *prunedFallback, apiPath string, r *http.Request, bodyBytes []byte, triedByID map[string]struct{}, budget, attempt int, retry *config.RetryConfig, target HistoricalTarget) (*http.Response, *upstream.Upstream, upstream.CBToken, error) {
+	untried := func(u *upstream.Upstream) bool {
+		_, tried := triedByID[u.ID]
+		return !tried
+	}
+	pass := func(keep func(*upstream.Upstream) bool) (*http.Response, *upstream.Upstream, upstream.CBToken, bool, error) {
+		ups := n.pool.SelectForPathFiltered(apiPath, budget, keep)
+		if len(ups) == 0 {
+			return nil, nil, upstream.CBToken{}, false, nil
+		}
+		resp, u, tok, used, err := n.tryPruned(ctx, ups, r, bodyBytes, apiPath, triedByID, attempt, retry, target)
+		budget -= used
+		attempt += used
+		return resp, u, tok, used > 0, err
+	}
+
+	resp, u, tok, ran, err := pass(func(u *upstream.Upstream) bool { return u.IsArchive() && untried(u) })
+	if ran {
+		metricArchivePromotion.WithLabelValues(n.id, archivePromotionOnError).Inc()
+	}
+	if resp == nil && err == nil && n.cfg.Routing.PruningPeerRetry && budget > 0 && ctx.Err() == nil {
+		resp, u, tok, ran, err = pass(func(u *upstream.Upstream) bool { return !u.IsArchive() && untried(u) })
+		if ran && err == nil {
+			outcome := peerRetryExhausted
+			if resp != nil {
+				outcome = peerRetryServed
+			}
+			metricPruningPeerRetry.WithLabelValues(n.id, outcome).Inc()
+		}
+	}
+	if err != nil {
+		f.discard()
+		return nil, nil, upstream.CBToken{}, err
+	}
+	if resp != nil {
+		f.discard()
+		return resp, u, tok, nil
+	}
+	return n.takeForClient(ctx, f)
+}
+
+// tryPruned forwards to ups in order and returns the first response that is
+// neither 5xx nor pruning-shaped, with its unsettled token. A nil response
+// with a nil error means every candidate failed. The error is set only for a
+// client cancel. used counts the candidates it processed.
+func (n *Network) tryPruned(ctx context.Context, ups []*upstream.Upstream, r *http.Request, bodyBytes []byte, apiPath string, triedByID map[string]struct{}, attempt int, retry *config.RetryConfig, target HistoricalTarget) (*http.Response, *upstream.Upstream, upstream.CBToken, int, error) {
+	used := 0
+	for _, u := range ups {
+		if retry != nil && attempt+used > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(retryDelay(retry, attempt+used-1)):
+			}
+		}
+		// An expired deadline would fail the forward before it reaches u,
+		// and that failure must not count against u's circuit breaker.
+		if ctx.Err() != nil {
+			break
+		}
+		triedByID[u.ID] = struct{}{}
+		used++
+		attemptStarted := time.Now()
 		resp, tok, err := n.forward(ctx, u, r, bodyBytes)
 		if err != nil {
-			lastErr = err
 			if isClientCancel(ctx, err) {
 				tok.Release()
-				return nil, nil, upstream.CBToken{}, err
+				return nil, nil, upstream.CBToken{}, used, err
 			}
 			if errors.Is(err, upstream.ErrCircuitUnavailable) {
 				continue
 			}
-			tok.Failure()
+			n.logFailure(r, bodyBytes, apiPath, u.ID, 0, nil, nil, err, time.Since(attemptStarted), "pruning_retry_failed", "", attempt+used)
+			n.recordUpstreamFailure(u, tok, apiPath)
 			continue
 		}
 		if resp.StatusCode >= 500 {
+			failedBody, readErr := readAndFinalizeResponseBody(resp, n.maxResponseBytes)
 			resp.Body.Close() //nolint:errcheck
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			tok.Failure()
+			n.logFailure(r, bodyBytes, apiPath, u.ID, resp.StatusCode, resp.Header, failedBody, readErr, time.Since(attemptStarted), "pruning_retry_failed", "", attempt+used)
+			n.recordUpstreamFailure(u, tok, apiPath)
 			continue
 		}
-		// Archive upstreams still subject to pruning classification —
-		// if they also return pruning-shaped, treat as failure and
-		// continue. (Rare: archive upstream lacking the blob data.)
 		peeked, _ := peekBodyForPruning(resp, target)
 		if isPruningError(resp.StatusCode, peeked, target) {
+			u.RecordResponseStatus(resp.StatusCode)
 			resp.Body.Close() //nolint:errcheck
-			lastErr = fmt.Errorf("archive upstream returned pruning-shaped HTTP %d", resp.StatusCode)
-			tok.Release() // discarded unread: not a fault, but no verified success either
+			// Discarded unread: not a fault, but no verified success either.
+			tok.Release()
 			continue
 		}
-		return resp, u, tok, nil
+		return resp, u, tok, used, nil
 	}
-	return nil, nil, upstream.CBToken{}, lastErr
+	return nil, nil, upstream.CBToken{}, used, nil
 }
 
 // forward dispatches one request to u and never settles the returned CBToken;

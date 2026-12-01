@@ -96,6 +96,7 @@ Archive routing metrics (see [Configuration: Archive upstreams](configuration.md
 - `ebeacon_upstream_archive{network,upstream}` — gauge, `1` if the upstream is configured with `archive: true`, `0` otherwise.
 - `ebeacon_archive_promotion_total{network,reason}` — counter of requests routed to archive upstreams. `reason` is `proactive` (the target slot/epoch was older than the retention window so archive was used on the first attempt) or `pruning_error` (a pruned upstream returned a 404 and the retry budget was promoted to archive candidates).
 - `ebeacon_pruning_error_no_archive_total{network}` — counter of pruning-shaped 404s returned to clients because no upstream in the network is marked `archive: true`. A sustained non-zero rate here is a direct signal that configuring an archive upstream would convert those errors into successful responses.
+- `ebeacon_pruning_peer_retry_total{network,outcome}`: counter of pruning-shaped responses retried on non-archive peers (`routing.pruningPeerRetry`). `outcome` is `served` (a peer returned a usable response) or `exhausted` (the client got the original response). eBeacon counts `served` when it selects the response, before it reads the body, so a later body read failure is not visible here.
 
 The bundled Grafana overview dashboard has an **Archive Routing** row covering these, including an overlay of promotions vs no-archive 404s to help decide whether to add an archive upstream to a network.
 

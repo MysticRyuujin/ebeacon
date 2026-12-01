@@ -331,13 +331,19 @@ func (p *Pool) SelectForPathPreferCanonicalHead(apiPath string, n int) []*Upstre
 // upstream error unchanged (for error-driven retry, where no archive exists
 // to promote to).
 func (p *Pool) SelectForPathArchive(apiPath string, n int) []*Upstream {
+	return p.SelectForPathFiltered(apiPath, n, (*Upstream).IsArchive)
+}
+
+// SelectForPathFiltered filters before selection so that excluded upstreams
+// cannot fill the top n and push eligible ones out.
+func (p *Pool) SelectForPathFiltered(apiPath string, n int, keep func(*Upstream) bool) []*Upstream {
 	p.mu.RLock()
-	archives := filter(p.upstreams, (*Upstream).IsArchive)
+	candidates := filter(p.upstreams, keep)
 	p.mu.RUnlock()
-	if len(archives) == 0 {
+	if len(candidates) == 0 {
 		return nil
 	}
-	return p.selectFromCandidatesForPath(archives, n, apiPath, false)
+	return p.selectFromCandidatesForPath(candidates, n, apiPath, false)
 }
 
 // HasArchive reports whether any upstream in the pool is configured as archive.

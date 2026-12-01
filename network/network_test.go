@@ -2911,6 +2911,90 @@ func TestNetwork_HedgeLoserConnectionsReturnToZero(t *testing.T) {
 	}
 }
 
+func hedgeFastFailNetwork(t *testing.T, failingURL, okURL string) *Network {
+	t.Helper()
+	cfg := mustCfg(t, netID(t), failingURL, nil)
+	cfg.Networks[0].Upstreams = []config.UpstreamConfig{
+		{ID: "u1", URL: failingURL, Priority: 0},
+		{ID: "u2", URL: okURL, Priority: 1},
+	}
+	cfg.Failsafe.Hedge = &config.HedgeConfig{Delay: 2 * time.Second, MaxCount: 1}
+	n, err := New(&cfg.Networks[0], cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func serveHedgeFastFail(t *testing.T, n *Network) {
+	t.Helper()
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodGet, "/eth/v1/node/version", nil)
+	rec := httptest.NewRecorder()
+	n.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d body %q", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("next hedge waited for the hedge delay: took %v", elapsed)
+	}
+}
+
+func TestNetwork_HedgeFiresNextOnFast5xx(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failing.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"ok"}`))
+	}))
+	defer ok.Close()
+
+	serveHedgeFastFail(t, hedgeFastFailNetwork(t, failing.URL, ok.URL))
+}
+
+func TestNetwork_HedgeFiresNextOnConnectionError(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"ok"}`))
+	}))
+	defer ok.Close()
+
+	serveHedgeFastFail(t, hedgeFastFailNetwork(t, closedURL, ok.URL))
+}
+
+func TestNetwork_HedgeStalled5xxBodyDoesNotBlock(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer failing.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"ok"}`))
+	}))
+	defer ok.Close()
+
+	n := hedgeFastFailNetwork(t, failing.URL, ok.URL)
+	serveHedgeFastFail(t, n)
+
+	u1, u2 := n.pool.ByID("u1"), n.pool.ByID("u2")
+	deadline := time.Now().Add(2 * time.Second)
+	for u1.ActiveConns() != 0 || u2.ActiveConns() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("stalled 5xx attempt leaked active connections: u1=%d u2=%d", u1.ActiveConns(), u2.ActiveConns())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestNetwork_DrainedHedgeAttemptFreesRecoveryProbe(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)

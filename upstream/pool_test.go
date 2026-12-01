@@ -406,6 +406,33 @@ func TestPool_SelectForPathArchive_FiltersToArchiveOnly(t *testing.T) {
 	}
 }
 
+func TestPool_SelectForPathFiltered_FiltersBeforeTruncation(t *testing.T) {
+	t.Parallel()
+	health := config.HealthConfig{MaxSyncDistance: 10}
+	cb := &config.CircuitBreakerConfig{
+		FailureThreshold: 5,
+		SuccessThreshold: 2,
+		HalfOpenAfter:    30 * time.Second,
+	}
+	p, err := NewPool(fmt.Sprintf("pool_%d_%s", poolLabelSeq.Add(1), strings.ReplaceAll(t.Name(), "/", "_")), []config.UpstreamConfig{
+		{ID: "archive-a", URL: "http://a", Priority: 0, Archive: true},
+		{ID: "archive-b", URL: "http://b", Priority: 0, Archive: true},
+		{ID: "peer", URL: "http://c", Priority: 5},
+	}, config.RoutingConfig{LoadBalancing: "round-robin"}, health, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notArchive := func(u *Upstream) bool { return !u.IsArchive() }
+	ups := p.SelectForPathFiltered("/eth/v2/beacon/blocks/12345", 1, notArchive)
+	if len(ups) != 1 || ups[0].ID != "peer" {
+		t.Fatalf("expected [peer], got %+v", upstreamIDs(ups))
+	}
+	if got := p.SelectForPathFiltered("/eth/v2/beacon/blocks/12345", 2, func(*Upstream) bool { return false }); got != nil {
+		t.Fatalf("expected nil when the filter keeps nothing, got %+v", upstreamIDs(got))
+	}
+}
+
 func TestPool_SelectForPathArchive_NoArchiveReturnsNil(t *testing.T) {
 	t.Parallel()
 	health := config.HealthConfig{MaxSyncDistance: 10}
