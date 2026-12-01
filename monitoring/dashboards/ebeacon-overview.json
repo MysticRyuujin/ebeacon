@@ -1399,7 +1399,7 @@
       }
     },
     {
-      "id": 20,
+      "id": 207,
       "type": "row",
       "title": "API Key Breakdown",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 139 },
@@ -1433,7 +1433,7 @@
       }
     },
     {
-      "id": 22,
+      "id": 208,
       "type": "timeseries",
       "title": "Requests by API Key & Status",
       "description": "Request rate by API key and HTTP status class",
@@ -1463,7 +1463,7 @@
       }
     },
     {
-      "id": 23,
+      "id": 209,
       "type": "table",
       "title": "API Key Request Summary",
       "description": "Total requests per API key over selected time range",
