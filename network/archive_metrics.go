@@ -23,7 +23,16 @@ var metricPruningErrorNoArchive = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "Pruning-shaped 404 responses returned to clients because no archive upstream is configured",
 }, []string{"network"})
 
+// "served" counts at response selection, before ServeHTTP reads the body.
+var metricPruningPeerRetry = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "ebeacon_pruning_peer_retry_total",
+	Help: "Pruning-shaped responses retried on non-archive peer upstreams, by outcome",
+}, []string{"network", "outcome"})
+
 const (
 	archivePromotionProactive = "proactive"
 	archivePromotionOnError   = "pruning_error"
+
+	peerRetryServed    = "served"
+	peerRetryExhausted = "exhausted"
 )

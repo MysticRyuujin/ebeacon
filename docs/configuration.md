@@ -295,11 +295,13 @@ Two routing behaviors are driven by the flag:
 
    Epoch thresholds use the network's configured `slotsPerEpoch`. When the target is demonstrably older than the threshold, eBeacon routes directly to `archive: true` upstreams on the first attempt and skips the pruned tier entirely. Named identifiers (`head`, `finalized`, `justified`, `genesis`) and root-based lookups are not classified proactively because their slot is unknown; they use normal routing.
 
-2. **Error-driven fallthrough.** For cases proactive classification cannot cover (by-root lookups where the slot is unknown, or requests that sat just inside the conservative threshold but outside the client's actual retention), eBeacon watches for pruning-shaped responses. A 404 on a historical-id path triggers promotion. Recognized PeerDAS custody-related 400 responses on blob endpoints do the same. The remaining retry budget is filled with archive-capable candidates and the request continues; the client sees the original response only if the archive tier also fails. Execution payload envelope 404s never trigger promotion: a Gloas slot whose payload was withheld has no envelope, so a 404 is a normal answer.
+2. **Error-driven fallthrough.** For cases proactive classification cannot cover (by-root lookups where the slot is unknown, or requests that sat just inside the conservative threshold but outside the client's actual retention), eBeacon watches for pruning-shaped responses. A 404 on a historical-id path triggers promotion. Recognized PeerDAS custody-related 400 responses on blob endpoints do the same. eBeacon then tries archive upstreams that this request has not tried yet, within the remaining retry budget. The client sees the original response only if every retry also fails. A 5xx from an archive upstream does not replace that response with a 502. Execution payload envelope 404s never trigger promotion: a Gloas slot whose payload was withheld has no envelope, so a 404 is a normal answer.
 
 Priority continues to apply inside the archive subset. A `priority: 0` local archive node beats a `priority: 10` cloud archive provider. The same `weight` and load-balancing rules apply between equal-priority archive upstreams.
 
-If no upstream in the pool is marked `archive: true`, behavior is unchanged from pre-archive releases: pruning-shaped 404s propagate to clients, and `ebeacon_pruning_error_no_archive_total` (see [Operations Guide](operations.md#metrics)) ticks so you can see the signal that configuring an archive upstream would convert those errors into successful responses.
+If no upstream in the pool is marked `archive: true` and `routing.pruningPeerRetry` is off, behavior is unchanged from pre-archive releases: pruning-shaped 404s propagate to clients, and `ebeacon_pruning_error_no_archive_total` (see [Operations Guide](operations.md#metrics)) ticks so you can see the signal that configuring an archive upstream would convert those errors into successful responses.
+
+**Peer retry for pruned pools.** Set `routing.pruningPeerRetry: true` to retry a pruning-shaped response on other non-archive upstreams. eBeacon does this only after no untried archive upstream can serve the request. This helps pools of pruned nodes with different retention, for example different client implementations. The peer budget is the attempts left in `failsafe.retry.maxAttempts` after the first attempt and any hedged attempts, with a minimum of one. Archive retries in the same request use up that budget first. With retry unset and no archive upstream, peer retry adds one attempt. If no peer can serve, the client gets the original response. State lookups can force a state regeneration on each peer, so this option adds load to the pool. `ebeacon_pruning_peer_retry_total` counts each peer retry by outcome.
 
 **Pruning detection is heuristic-based.** eBeacon treats an HTTP 404 on a historical-id path as pruning-shaped. For HTTP 400 responses on blob endpoints, it checks a bounded body prefix for known PeerDAS custody-error phrases. The cost of a false positive is one extra upstream roundtrip; if the archive retry also fails, eBeacon returns the original response.
 
@@ -315,6 +317,7 @@ routing:
   rebalanceInterval: 30s
   rebalanceThreshold: 1.5
   rebalanceMaxSweep: 10
+  pruningPeerRetry: false
   scoreWeights:
     errorRate: 4.0
     latency: 8.0

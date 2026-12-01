@@ -358,17 +358,18 @@ Two mechanisms decide when archive upstreams get used:
 
 1. **Proactive classification.** Request paths that carry a numeric slot or epoch are classified up front. If the target is older than the per-endpoint retention window (blob sidecars 4096 epochs, blocks and execution payload envelopes 33024 epochs, states 8192 slots, duties 1 epoch), eBeacon skips pruned upstreams on the first attempt and routes to archive-capable ones directly. The epoch-based thresholds use the network's configured `slotsPerEpoch`. Named identifiers (`head`, `finalized`, `justified`, `genesis`) and root-based lookups cannot be classified this way because their slot is unknown, so they flow through normal routing.
 
-2. **Error-driven fallthrough.** If a pruned upstream returns a 404 for a historical-id path — or a blob endpoint returns a recognized PeerDAS custody-related 400 — eBeacon promotes the remaining retry budget to archive upstreams and continues the request without exposing that response when an archive upstream succeeds. This covers by-root lookups and requests that sat just inside the conservative retention threshold but outside the client's actual retention. Execution payload envelope 404s are excluded: a Gloas slot whose payload was withheld has no envelope, so the 404 is a normal answer.
+2. **Error-driven fallthrough.** If a pruned upstream returns a 404 for a historical-id path — or a blob endpoint returns a recognized PeerDAS custody-related 400 — eBeacon retries on untried archive upstreams within the remaining retry budget and continues the request without exposing that response when an archive upstream succeeds. If every retry fails, the client gets the original response. This covers by-root lookups and requests that sat just inside the conservative retention threshold but outside the client's actual retention. Execution payload envelope 404s are excluded: a Gloas slot whose payload was withheld has no envelope, so the 404 is a normal answer.
 
-Priority still applies within the archive subset. A `priority: 0` local archive beats a `priority: 10` cloud archive. If no upstream is marked `archive: true`, behavior matches pre-archive releases: pruning-shaped 404s propagate to the client unchanged, and `ebeacon_pruning_error_no_archive_total` ticks so operators can see the signal that adding an archive upstream would help.
+Priority still applies within the archive subset. A `priority: 0` local archive beats a `priority: 10` cloud archive. Pools without archive upstreams can set `routing.pruningPeerRetry: true` to retry pruning-shaped responses on other pruned upstreams, which helps when their retention differs. If no upstream is marked `archive: true` and peer retry is off, behavior matches pre-archive releases: pruning-shaped 404s propagate to the client unchanged, and `ebeacon_pruning_error_no_archive_total` ticks so operators can see the signal that adding an archive upstream would help.
 
 Relevant Prometheus metrics:
 
 - `ebeacon_upstream_archive{network,upstream}` — 1 if archive, 0 if pruned
 - `ebeacon_archive_promotion_total{network,reason}` — counter, `reason` is `proactive` or `pruning_error`
 - `ebeacon_pruning_error_no_archive_total{network}` — counter of pruning-shaped responses returned because no archive upstream exists
+- `ebeacon_pruning_peer_retry_total{network,outcome}` — counter of peer retries, `outcome` is `served` or `exhausted`
 
-The bundled Grafana overview dashboard has an **Archive Routing** row covering all three.
+The bundled Grafana overview dashboard has an **Archive Routing** row covering the first three.
 
 When hedge is enabled (`failsafe.hedge`) and proactive archive routing fires, multiple parallel requests go to archive upstreams simultaneously. For metered providers like QuickNode or Alchemy, either disable hedge for that network or set per-upstream `rateLimiting.autoTune` to stay inside your plan.
 

@@ -196,6 +196,7 @@ type RoutingConfig struct {
 	RebalanceInterval  time.Duration `yaml:"rebalanceInterval"`
 	RebalanceThreshold float64       `yaml:"rebalanceThreshold"` // multiplier over mean (default 1.5)
 	RebalanceMaxSweep  int           `yaml:"rebalanceMaxSweep"`  // max sessions moved per tick (default 10)
+	PruningPeerRetry   bool          `yaml:"pruningPeerRetry"`
 
 	ScoreWeights    *ScoreWeightsConfig `yaml:"scoreWeights"`
 	ScoreWindowSize int                 `yaml:"scoreWindowSize"` // rolling window size (default 100)

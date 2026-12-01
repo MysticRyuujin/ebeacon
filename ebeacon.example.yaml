@@ -236,6 +236,7 @@ networks:
       rebalanceInterval: 30s      # how often to redistribute sticky sessions
       rebalanceThreshold: 1.5     # sessions on upstream > 1.5x mean triggers redistribution
       rebalanceMaxSweep: 10       # max sessions moved per rebalance tick
+      pruningPeerRetry: false     # retry pruning-shaped 404s on other non-archive upstreams
 
       # Routing order is: candidate health/fork filter -> priority -> loadBalancing strategy.
       # Lower priority numbers always win over higher ones. Use priority 0 for local/self-hosted
