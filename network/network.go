@@ -1223,7 +1223,7 @@ func (n *Network) executeFS(ctx context.Context, r *http.Request, bodyBytes []by
 				}
 				fallback := n.holdPruned(resp, u, tok)
 				budget := max(maxAttempts-(i+1), 1)
-				pResp, pU, pTok, pErr := n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, budget, i+1, fs.Retry, target)
+				pResp, pU, pTok, pErr := n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, budget, budget, i+1, fs.Retry, target)
 				if pErr != nil {
 					cancelTimeout()
 					return nil, nil, upstream.CBToken{}, pErr
@@ -1502,8 +1502,11 @@ loop:
 		// The retry passes run under the parent request ctx so the outer
 		// failsafe timeout still applies. If hedge used most of that budget,
 		// the retries may not complete and the fallback is returned.
-		budget := max(fs.MaxAttempts()-fired, 1)
-		return n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, budget, fired, fs.Retry, target)
+		// Archive keeps its pre-peer-retry allowance; peer retries, which add
+		// load to pruned nodes, count the hedged attempts against maxAttempts.
+		archiveBudget := max(maxFire, fs.MaxAttempts())
+		peerBudget := max(fs.MaxAttempts()-fired, 1)
+		return n.retryPruned(ctx, fallback, apiPath, r, bodyBytes, triedByID, archiveBudget, peerBudget, fired, fs.Retry, target)
 	}
 
 	cancelAll()
@@ -1578,16 +1581,17 @@ func (n *Network) takeForClient(ctx context.Context, f *prunedFallback) (*http.R
 
 // retryPruned retries a pruning-shaped response on untried archive
 // upstreams, then on untried non-archive peers when routing.pruningPeerRetry
-// is set. Both passes share budget. attempt is the number of attempts this
-// request already made; it drives the retry backoff. When nothing serves, the
-// client gets the fallback.
-func (n *Network) retryPruned(ctx context.Context, f *prunedFallback, apiPath string, r *http.Request, bodyBytes []byte, triedByID map[string]struct{}, budget, attempt int, retry *config.RetryConfig, target HistoricalTarget) (*http.Response, *upstream.Upstream, upstream.CBToken, error) {
+// is set. The archive pass may use archiveBudget attempts. The peer pass gets
+// what is left of budget after the archive pass. attempt is the number of
+// attempts this request already made; it drives the retry backoff. When
+// nothing serves, the client gets the fallback.
+func (n *Network) retryPruned(ctx context.Context, f *prunedFallback, apiPath string, r *http.Request, bodyBytes []byte, triedByID map[string]struct{}, archiveBudget, budget, attempt int, retry *config.RetryConfig, target HistoricalTarget) (*http.Response, *upstream.Upstream, upstream.CBToken, error) {
 	untried := func(u *upstream.Upstream) bool {
 		_, tried := triedByID[u.ID]
 		return !tried
 	}
-	pass := func(keep func(*upstream.Upstream) bool) (*http.Response, *upstream.Upstream, upstream.CBToken, bool, error) {
-		ups := n.pool.SelectForPathFiltered(apiPath, budget, keep)
+	pass := func(limit int, keep func(*upstream.Upstream) bool) (*http.Response, *upstream.Upstream, upstream.CBToken, bool, error) {
+		ups := n.pool.SelectForPathFiltered(apiPath, limit, keep)
 		if len(ups) == 0 {
 			return nil, nil, upstream.CBToken{}, false, nil
 		}
@@ -1597,12 +1601,12 @@ func (n *Network) retryPruned(ctx context.Context, f *prunedFallback, apiPath st
 		return resp, u, tok, used > 0, err
 	}
 
-	resp, u, tok, ran, err := pass(func(u *upstream.Upstream) bool { return u.IsArchive() && untried(u) })
+	resp, u, tok, ran, err := pass(archiveBudget, func(u *upstream.Upstream) bool { return u.IsArchive() && untried(u) })
 	if ran {
 		metricArchivePromotion.WithLabelValues(n.id, archivePromotionOnError).Inc()
 	}
 	if resp == nil && err == nil && n.cfg.Routing.PruningPeerRetry && budget > 0 && ctx.Err() == nil {
-		resp, u, tok, ran, err = pass(func(u *upstream.Upstream) bool { return !u.IsArchive() && untried(u) })
+		resp, u, tok, ran, err = pass(budget, func(u *upstream.Upstream) bool { return !u.IsArchive() && untried(u) })
 		if ran && err == nil {
 			outcome := peerRetryExhausted
 			if resp != nil {
@@ -1657,10 +1661,14 @@ func (n *Network) tryPruned(ctx context.Context, ups []*upstream.Upstream, r *ht
 			continue
 		}
 		if resp.StatusCode >= 500 {
-			failedBody, readErr := readAndFinalizeResponseBody(resp, n.maxResponseBytes)
-			resp.Body.Close() //nolint:errcheck
-			n.logFailure(r, bodyBytes, apiPath, u.ID, resp.StatusCode, resp.Header, failedBody, readErr, time.Since(attemptStarted), "pruning_retry_failed", "", attempt+used)
 			n.recordUpstreamFailure(u, tok, apiPath)
+			// Read and log the failed body off the retry path: a 5xx whose
+			// body stalls must not use up the time left for the next upstream.
+			go func(u *upstream.Upstream, resp *http.Response, duration time.Duration, attempt int) {
+				failedBody, readErr := readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+				resp.Body.Close() //nolint:errcheck
+				n.logFailure(r, bodyBytes, apiPath, u.ID, resp.StatusCode, resp.Header, failedBody, readErr, duration, "pruning_retry_failed", "", attempt)
+			}(u, resp, time.Since(attemptStarted), attempt+used)
 			continue
 		}
 		peeked, _ := peekBodyForPruning(resp, target)

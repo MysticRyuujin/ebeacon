@@ -542,3 +542,47 @@ func TestPeerRetry_StalledGzipFallbackDiscardedSafely(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestPeerRetry_HedgeKeepsArchiveAllowance(t *testing.T) {
+	var p1Hits, p2Hits, arch1Hits, arch2Hits atomic.Int64
+	p1 := statusServer(t, &p1Hits, http.StatusNotFound, `{"message":"p1"}`)
+	p2 := statusServer(t, &p2Hits, http.StatusNotFound, `{"message":"p2"}`)
+	arch1 := statusServer(t, &arch1Hits, http.StatusServiceUnavailable, `{"message":"arch1"}`)
+	arch2 := statusServer(t, &arch2Hits, http.StatusOK, `{"data":"arch2"}`)
+
+	id := netID(t)
+	n := buildPeerRetryConfig(t, id, []peerTestUpstream{
+		{id: "p1", url: p1.URL, priority: 0},
+		{id: "p2", url: p2.URL, priority: 1},
+		{id: "arch1", url: arch1.URL, priority: 10, archive: true},
+		{id: "arch2", url: arch2.URL, priority: 11, archive: true},
+	}, peerTestOptions{maxAttempts: 3, hedge: true})
+
+	rec := serveByRoot(n)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "arch2") {
+		t.Fatalf("second archive should serve after hedges: got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPeerRetry_StalledArchive5xxBodyDoesNotBlockNextArchive(t *testing.T) {
+	var aHits, arch1Hits, arch2Hits atomic.Int64
+	a := statusServer(t, &aHits, http.StatusNotFound, `{"message":"A"}`)
+	arch1 := stalledBodyServer(t, &arch1Hits, http.StatusServiceUnavailable)
+	arch2 := statusServer(t, &arch2Hits, http.StatusOK, `{"data":"arch2"}`)
+
+	id := netID(t)
+	n := buildPeerRetryConfig(t, id, []peerTestUpstream{
+		{id: "a", url: a.URL, priority: 0},
+		{id: "arch1", url: arch1.URL, priority: 10, archive: true},
+		{id: "arch2", url: arch2.URL, priority: 11, archive: true},
+	}, peerTestOptions{maxAttempts: 3, timeout: 3 * time.Second})
+
+	start := time.Now()
+	rec := serveByRoot(n)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "arch2") {
+		t.Fatalf("second archive should serve: got %d %q", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("stalled 503 body delayed the next archive: took %v", elapsed)
+	}
+}
