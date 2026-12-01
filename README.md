@@ -369,7 +369,7 @@ Relevant Prometheus metrics:
 - `ebeacon_pruning_error_no_archive_total{network}` — counter of pruning-shaped responses returned because no archive upstream exists
 - `ebeacon_pruning_peer_retry_total{network,outcome}` — counter of peer retries, `outcome` is `served` or `exhausted`
 
-The bundled Grafana overview dashboard has an **Archive Routing** row covering the first three.
+The bundled Grafana overview dashboard has an **Archive Routing** row covering all four.
 
 When hedge is enabled (`failsafe.hedge`) and proactive archive routing fires, multiple parallel requests go to archive upstreams simultaneously. For metered providers like QuickNode or Alchemy, either disable hedge for that network or set per-upstream `rateLimiting.autoTune` to stay inside your plan.
 
