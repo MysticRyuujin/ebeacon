@@ -617,6 +617,9 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	spoolFailure := func(err error) {
 		slog.Error("snapshot spool failed", "network", n.id, "err", err)
+		metricSpoolFailures.WithLabelValues(n.id, r.Method).Inc()
+		n.reqTotal.WithLabelValues("none", "error").Inc()
+		n.logFailure(r, bodyBytes, apiPath, "", http.StatusInternalServerError, nil, nil, err, time.Since(start), "snapshot_spool_error", "", 0)
 		reject(http.StatusInternalServerError, "snapshot storage unavailable")
 	}
 	if snapshot && n.Snapshots != nil {
@@ -635,6 +638,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// multiplexed path settles inside the leader closure instead, so cbTok
 	// stays zero (a no-op) for those callers.
 	var cbTok upstream.CBToken
+	var releaseSnapshot func()
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		dedupKey := dedupKey(n.id, r.Method, r.URL, bodyBytes, cacheScope, acceptBinary)
@@ -722,7 +726,8 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !n.Snapshots.acquire(r.Context()) {
 				execErr = errSnapshotBusy
 			} else {
-				defer n.Snapshots.release()
+				releaseSnapshot = sync.OnceFunc(n.Snapshots.release)
+				defer releaseSnapshot()
 			}
 		}
 		if execErr == nil {
@@ -771,6 +776,9 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if !bodyBuffered {
 		respBody, err = readBody(resp)
+		if releaseSnapshot != nil {
+			releaseSnapshot()
+		}
 		if errors.Is(err, errSpool) {
 			cbTok.Release()
 			spoolFailure(err)

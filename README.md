@@ -423,6 +423,8 @@ eBeacon skips automatic head refreshes for these snapshots.
 - Set `server.snapshotQueueTimeout` to 5s to wait for a slot. The default is 0 (no wait).
   A slow fetch can delay another network. The queue holds one waiter per slot. A full queue or an expired wait returns HTTP 503 with `Retry-After`.
 - Set `server.snapshotSpoolDir` to a writable directory on disk to buffer successful snapshots before allocating the exact response size.
+  At startup, eBeacon must create, write and remove a test file there.
+  Monitor `ebeacon_snapshot_spool_failures_total` for storage errors during requests.
   Leave it empty to keep the default in-memory reader. Allow up to `server.maxResponseBodyBytes` of free disk space per slot.
   Avoid a memory-backed filesystem. Each response still needs one full buffer in RAM while clients read it.
 - For the memory driver, set `cache.maxBytes` per network and `cache.maxEntryBytes` per response. Zero disables each limit.

@@ -140,4 +140,48 @@ func TestSnapshotAcrossNetworks(t *testing.T) {
 	b.snapshotSpoolDir = t.TempDir() + "/missing"
 	post("{}", 500)
 	get(b, snapshotPath, 500)
+	for _, method := range []string{"GET", "POST"} {
+		if got := counterValue(t, "ebeacon_snapshot_spool_failures_total", map[string]string{"network": b.id, "method": method}); got != 1 {
+			t.Fatalf("%s spool failures: %v", method, got)
+		}
+	}
+	if got := counterValue(t, "ebeacon_requests_total", map[string]string{"network": b.id, "upstream": "none", "status_class": "error"}); got != 2 {
+		t.Fatalf("local errors: %v", got)
+	}
+}
+
+type snapshotWriter struct {
+	*httptest.ResponseRecorder
+	check func()
+}
+
+func (w snapshotWriter) Write(p []byte) (int, error) {
+	w.check()
+	return w.ResponseRecorder.Write(p)
+}
+func TestSnapshotSlotReleasedBeforeWrite(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("snapshot"))
+	}))
+	defer up.Close()
+	cfg := mustCfg(t, netID(t), up.URL, nil)
+	n, err := New(&cfg.Networks[0], cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Snapshots = NewSnapshotLimiter(config.ServerConfig{MaxConcurrentSnapshots: 1})
+	for _, method := range []string{"GET", "POST"} {
+		checked := false
+		w := snapshotWriter{httptest.NewRecorder(), func() {
+			checked = true
+			if !n.Snapshots.acquire(t.Context()) {
+				t.Fatalf("%s held slot through client write", method)
+			}
+			n.Snapshots.release()
+		}}
+		n.ServeHTTP(w, httptest.NewRequest(method, snapshotPath, nil))
+		if !checked || w.Code != 200 {
+			t.Fatalf("%s: %d", method, w.Code)
+		}
+	}
 }

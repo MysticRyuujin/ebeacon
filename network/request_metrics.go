@@ -8,6 +8,10 @@ import (
 // Per-network request and cache metrics. Each Network curries the network
 // label once in New.
 var (
+	metricSpoolFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ebeacon_snapshot_spool_failures_total",
+		Help: "Requests that failed because local snapshot storage was unavailable.",
+	}, []string{"network", "method"})
 	metricReqTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "ebeacon_requests_total",
 		Help: "Proxy requests by upstream and HTTP status class",
