@@ -101,10 +101,21 @@ func TestConsensusPolicy_ExecuteNoConsensus(t *testing.T) {
 }
 
 func TestNetwork_ConsensusWithGzipUpstreams(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(map[bool]string{true: "gzip", false: "identity"}[enabled], func(t *testing.T) {
+			testConsensusEncoding(t, enabled)
+		})
+	}
+}
+
+func testConsensusEncoding(t *testing.T, enabled bool) {
 	payload := `{"data":{"root":"0xabc"}}`
 	gzHandler := func(level int) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			if !enabled && r.Header.Get("Accept-Encoding") != "identity" {
+				t.Errorf("upstream encoding: %q", r.Header.Get("Accept-Encoding"))
+			}
 			if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 				w.Header().Set("Content-Encoding", "gzip")
 				gz, _ := gzip.NewWriterLevel(w, level)
@@ -124,6 +135,7 @@ func TestNetwork_ConsensusWithGzipUpstreams(t *testing.T) {
 
 	id := netID(t)
 	cfg := mustCfg(t, id, a.URL, nil)
+	cfg.Server.EnableGzip = &enabled
 	cfg.Networks[0].Upstreams = []config.UpstreamConfig{
 		{ID: "u1", URL: a.URL},
 		{ID: "u2", URL: b.URL},

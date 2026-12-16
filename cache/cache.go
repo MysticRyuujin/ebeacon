@@ -112,11 +112,16 @@ type Entry struct {
 	status  int
 	headers http.Header
 	body    []byte
+	// packed replaces body with a zstd frame; size is the body length it encodes.
+	packed  []byte
+	size    int
 	created time.Time
 	expires time.Time // zero = never expires
 
 	gzipOnce sync.Once
 	gzipBody []byte
+	zstdOnce sync.Once
+	zstdBody []byte
 }
 
 // Snapshot is a serializable view of a cached response entry.
@@ -137,10 +142,20 @@ type policy struct {
 	methods map[string]bool
 }
 
+type fill struct {
+	generation uint64
+	users      int
+}
+
 // Cache is a concurrent LRU cache keyed by request signature.
 type Cache struct {
-	store    Store
-	policies []policy
+	fillsMu    sync.RWMutex
+	fills      map[string]*fill
+	generation uint64
+	store      Store
+	policies   []policy
+	// packMinBytes is the smallest body stored as zstd; zero stores every body as is.
+	packMinBytes int64
 
 	metricHits   prometheus.Counter
 	metricMisses prometheus.Counter
@@ -188,7 +203,7 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 		mem := NewMemoryStore(cfg.MaxSize)
 		mem.maxBytes, mem.maxEntryBytes = cfg.MaxBytes, cfg.MaxEntryBytes
 		promauto.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding gzip copies.",
+			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding memoized gzip and zstd copies.",
 			ConstLabels: prometheus.Labels{"network": networkID},
 		}, func() float64 { mem.mu.Lock(); defer mem.mu.Unlock(); return float64(mem.used) })
 		promauto.NewCounterFunc(prometheus.CounterOpts{
@@ -204,8 +219,9 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 	}
 
 	c := &Cache{
-		store:    store,
-		policies: compiled,
+		store:        store,
+		policies:     compiled,
+		packMinBytes: cfg.CompressMinBytes,
 	}
 
 	c.metricHits = promauto.NewCounter(prometheus.CounterOpts{
@@ -259,16 +275,62 @@ func (c *Cache) Get(key string) *Entry {
 	return e
 }
 
-// Set stores a response under the given key with the given TTL.
-// TTL=0 means the entry never expires.
-func (c *Cache) Set(key string, status int, headers http.Header, body []byte, ttl time.Duration) {
+// BeginFill tracks invalidation even when a miss has no stored entry yet.
+// Call finish after the request completes, including on error.
+func (c *Cache) BeginFill(key string) (generation uint64, finish func()) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	if c.fills == nil {
+		c.fills = make(map[string]*fill)
+	}
+	f := c.fills[key]
+	if f == nil {
+		c.generation++
+		f = &fill{generation: c.generation}
+		c.fills[key] = f
+	}
+	f.users++
+	return f.generation, func() {
+		c.fillsMu.Lock()
+		defer c.fillsMu.Unlock()
+		f.users--
+		if f.users == 0 && c.fills[key] == f {
+			delete(c.fills, key)
+		}
+	}
+}
+
+// Set stores a response under the given key with the given TTL and returns the
+// entry, which the store may have declined. TTL=0 means the entry never expires.
+func (c *Cache) Set(key string, status int, headers http.Header, body []byte, ttl time.Duration) *Entry {
+	generation, finish := c.BeginFill(key)
+	defer finish()
+	return c.SetIfCurrent(key, generation, status, headers, body, ttl)
+}
+
+// SetIfCurrent returns the prepared response even if a purge prevented storage.
+func (c *Cache) SetIfCurrent(key string, generation uint64, status int, headers http.Header, body []byte, ttl time.Duration) *Entry {
 	now := time.Now()
 	e := &Entry{key: key, status: status, headers: headers.Clone(), body: body, created: now}
 	if ttl > 0 {
 		e.expires = now.Add(ttl)
 	}
+	// Binary and already encoded bodies are served as is, so packing them
+	// would only add a decode to every hit.
+	if c.packMinBytes > 0 && int64(len(body)) >= c.packMinBytes && headers.Get("Content-Encoding") == "" &&
+		!strings.HasPrefix(strings.ToLower(headers.Get("Content-Type")), "application/octet-stream") {
+		if z := Zstd(body); len(z) < len(body) {
+			e.body, e.packed, e.size = nil, z, len(body)
+		}
+	}
+	c.fillsMu.RLock()
+	defer c.fillsMu.RUnlock()
+	if f := c.fills[key]; f == nil || f.generation != generation {
+		return e
+	}
 	c.store.Set(key, e, ttl)
 	c.metricSize.Set(float64(c.store.Len()))
+	return e
 }
 
 // PromoteIf promotes all non-expired entries whose key satisfies fn to TTL=0
@@ -279,6 +341,9 @@ func (c *Cache) PromoteIf(fn func(key string) bool) int {
 
 // Delete removes an entry from the cache.
 func (c *Cache) Delete(key string) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	delete(c.fills, key)
 	c.store.Delete(key)
 	c.metricSize.Set(float64(c.store.Len()))
 }
@@ -286,12 +351,22 @@ func (c *Cache) Delete(key string) {
 // PurgeCollect removes all non-expired entries whose key satisfies fn, returns
 // the number of entries deleted and the keys that were purged.
 func (c *Cache) PurgeCollect(fn func(key string) bool) (int, []string) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	for key := range c.fills {
+		if fn(key) {
+			delete(c.fills, key)
+		}
+	}
 	var keys []string
 	for _, key := range c.store.Keys() {
 		if fn(key) {
-			c.Delete(key)
+			c.store.Delete(key)
 			keys = append(keys, key)
 		}
+	}
+	if len(keys) > 0 {
+		c.metricSize.Set(float64(c.store.Len()))
 	}
 	return len(keys), keys
 }
@@ -299,22 +374,44 @@ func (c *Cache) PurgeCollect(fn func(key string) bool) (int, []string) {
 // Entries returns up to limit cached entries as snapshots. limit <= 0 means all available entries.
 // Bodies are only copied into the snapshots when includeBody is true.
 func (c *Cache) Entries(limit int, includeBody bool) []Snapshot {
-	entries := c.store.Entries(limit, includeBody)
+	return c.preview(limit, "", includeBody, -1)
+}
+
+// Preview filters entries before decoding and limits the total uncompressed bytes.
+func (c *Cache) Preview(limit int, key string, budget int) []Snapshot {
+	return c.preview(limit, key, budget > 0, budget)
+}
+
+func (c *Cache) preview(limit int, key string, includeBody bool, budget int) []Snapshot {
+	scanLimit := limit
+	if key != "" {
+		scanLimit = 0
+	}
+	entries := c.store.Entries(scanLimit, false)
 	out := make([]Snapshot, 0, len(entries))
 	for _, entry := range entries {
-		if entry == nil {
+		if entry == nil || (key != "" && entry.key != key) {
 			continue
 		}
 		snapshot := Snapshot{
 			Key:      entry.key,
 			Status:   entry.status,
 			Headers:  entry.headers.Clone(),
-			BodySize: len(entry.body),
+			BodySize: entry.Size(),
 			Created:  entry.created,
 			Expires:  entry.expires,
 		}
-		if includeBody {
-			snapshot.Body = entry.body
+		if includeBody && (budget < 0 || entry.Size() <= budget) {
+			if budget >= 0 {
+				budget -= entry.Size()
+			}
+			if entry.packed == nil {
+				snapshot.Body = append([]byte(nil), entry.body...)
+			}
+			// The store hands back packed bodies as is, so the decode runs outside its lock.
+			if entry.packed != nil {
+				snapshot.Body, _ = zstdDecoder.DecodeAll(entry.packed, make([]byte, 0, entry.size))
+			}
 		}
 		out = append(out, snapshot)
 	}
@@ -329,7 +426,7 @@ func (c *Cache) Size() int {
 // Status returns the cached HTTP status.
 func (e *Entry) Status() int { return e.status }
 
-// Body returns the cached body bytes.
+// Body returns the cached body bytes. It is nil for a packed entry.
 func (e *Entry) Body() []byte { return e.body }
 
 // GzipBody returns the body compressed by compress. A memory-store entry is
@@ -346,18 +443,20 @@ func cloneEntry(e *Entry, includeBody bool) *Entry {
 	if e == nil {
 		return nil
 	}
-	body := e.body
-	if includeBody {
-		body = append([]byte(nil), e.body...)
-	}
-	return &Entry{
+	c := &Entry{
 		key:     e.key,
 		status:  e.status,
 		headers: e.headers.Clone(),
-		body:    body,
+		body:    e.body,
+		packed:  e.packed,
+		size:    e.size,
 		created: e.created,
 		expires: e.expires,
 	}
+	if includeBody && e.packed == nil {
+		c.body = append([]byte(nil), e.body...)
+	}
+	return c
 }
 
 // TTL returns how long this policy caches responses.

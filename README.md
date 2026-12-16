@@ -21,7 +21,7 @@ eBeacon is a fault-tolerant, high-performance reverse proxy for Ethereum Beacon 
 - Upstream priority tiers for preferred and backup upstreams
 - Archive upstream routing (serve historical queries pruned nodes can't)
 - Per-method/path failsafe overrides
-- gzip compression (client-proxy and proxy-upstream)
+- gzip compression (client-proxy and proxy-upstream) and zstd compression (client-proxy)
 - Configurable CORS for browser clients and frontend apps
 - Dugtrio-style client routing (path prefix to specific upstreams)
 - Network routing with API key authentication
@@ -170,7 +170,7 @@ Unknown YAML fields are rejected to catch misspellings. Network and upstream IDs
 
 | Section          | Purpose                                                                                                                                        |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| **server**       | `host`, `port`, `maxTimeout`, `enableGzip`, `maxResponseBodyBytes`, `trustedProxies`                                                           |
+| **server**       | `host`, `port`, `maxTimeout`, `enableGzip`, `enableZstd`, `maxResponseBodyBytes`, `trustedProxies`                                                           |
 | **cors**         | `allowedOrigins`, `allowedMethods`, `allowedHeaders`, `exposedHeaders`, `allowCredentials`, `maxAge` for browser access                        |
 | **failsafe**     | `timeout`, `retry`, `hedge`, `circuitBreaker`, `consensus` — global defaults merged per network; see docs                                      |
 | **health**       | `checkInterval`, `finalityInterval`, `maxSyncDistance`, `followDistance`, `maxHeadDistance` — sync/finality polling and degradation thresholds |
@@ -379,7 +379,7 @@ Responses are cached per network using path patterns and TTLs. **Finality-aware 
 
 Cache behavior is representation-aware:
 
-- transport encoding is interchangeable: cached responses can be served as plain or `gzip` depending on `Accept-Encoding`
+- transport encoding is interchangeable: cached responses can be served as plain, `gzip` or `zstd` depending on `Accept-Encoding`
 - JSON and SSZ / `application/octet-stream` are not interchangeable: they use distinct cache keys because eBeacon does not transcode between those representations
 
 Backends:
@@ -429,7 +429,10 @@ eBeacon skips automatic head refreshes for these snapshots.
   Avoid a memory-backed filesystem. Each response still needs one full buffer in RAM while clients read it.
 - For the memory driver, set `cache.maxBytes` per network and `cache.maxEntryBytes` per response. Zero disables each limit.
   Both limits count allocated body capacity. They exclude headers, keys and in-flight responses.
-  Either limit disables retention of gzip copies, so gzip hits use more CPU. Monitor `ebeacon_cache_body_bytes` and process memory.
+  Either limit disables retention of gzip and zstd copies, so compressed hits use more CPU. Monitor `ebeacon_cache_body_bytes` and process memory.
+- Set `cache.compressMinBytes` to store JSON bodies of at least that size as zstd. A Mainnet validator snapshot shrinks about sevenfold.
+  The byte limits then count the compressed size. A client that sends `Accept-Encoding: zstd` receives the stored bytes without more compression work.
+  Other clients receive a stream that eBeacon decodes on each hit. A cache miss costs one more compression pass for those clients.
 
 Monitor `ebeacon_snapshot_active`, `ebeacon_snapshot_waiting` and `ebeacon_snapshot_queue_wait_seconds` across networks.
 The counter `ebeacon_snapshot_rejections_total` separates disabled waits (`busy`), full queues (`queue_full`) and expired waits (`timeout`).

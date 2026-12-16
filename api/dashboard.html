@@ -326,6 +326,7 @@ function decodeBase64(value){
 }
 
 function formatPreviewBody(entry){
+	if(entry && entry.bodySize && !entry.bodyBase64){return '(body exceeds preview budget)';}
 	if(!entry || !entry.bodyBase64){
 		return '';
 	}

@@ -29,6 +29,7 @@ Use top-level `networks:` and optionally top-level `auth:`. Let HAProxy rewrite 
 - `server.port`: `5555`
 - `server.maxTimeout`: `60s`
 - `server.enableGzip`: defaults to enabled when omitted
+- `server.enableZstd`: defaults to enabled when omitted
 - `server.maxResponseBodyBytes`: `2147483648` (2 GiB)
 - `server.trustedProxies`: unset (forwarding headers trusted from any peer — see [`server`](#server))
 - `pprof.enabled`: `false`
@@ -88,11 +89,14 @@ server:
   port: 5555
   maxTimeout: 60s
   enableGzip: true
+  enableZstd: true
   maxResponseBodyBytes: 2147483648 # 2 GiB
   trustedProxies: ["10.0.0.0/8", "127.0.0.1"]
 ```
 
 `maxTimeout` drives request timeout policy ceilings and contributes to HTTP server write timeout. It also bounds multiplexed request executions, which run detached from any single client's connection.
+
+`enableZstd` lets eBeacon answer `Accept-Encoding: zstd` with zstd. eBeacon prefers zstd when gzip and zstd have equal quality values. Upstream requests use gzip when enabled and identity otherwise.
 
 `maxResponseBodyBytes` caps how much of an upstream response body (after gzip decompression) eBeacon buffers. Large beacon states can approach 1 GiB as JSON; the cap bounds memory against oversized or decompression-bomb responses from a misbehaving upstream. Over-limit responses surface to the client as `502`.
 

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/mysticryuujin/ebeacon/cache"
 	"github.com/mysticryuujin/ebeacon/config"
 	"github.com/mysticryuujin/ebeacon/debuglog"
@@ -194,6 +195,18 @@ var gzipPool = sync.Pool{
 		return gz
 	},
 }
+
+// encodingProbe asks contentEncoding whether a response could be encoded at all.
+var encodingProbe = &http.Request{Header: http.Header{"Accept-Encoding": {"zstd, gzip"}}}
+
+// zstdPool serves bodies too large to encode into a second buffer.
+var zstdPool = sync.Pool{
+	New: func() any {
+		zw, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(8<<20))
+		return zw
+	},
+}
 var noisyCacheQueryPathRe = regexp.MustCompile(`^/eth/v\d+/node/(?:peer_count|syncing)$`)
 
 var peersCacheQueryPathRe = regexp.MustCompile(`^/eth/v\d+/node/peers$`)
@@ -233,6 +246,7 @@ type Network struct {
 
 	// gzip enabled
 	gzipEnabled bool
+	zstdEnabled bool
 
 	// maxResponseBytes caps buffered upstream response bodies (post-gzip).
 	maxResponseBytes int64
@@ -301,6 +315,7 @@ func New(cfg *config.NetworkConfig, globalCfg *config.Config) (*Network, error) 
 		pool:             pool,
 		relay:            newSSERelay(cfg.ID, pool),
 		gzipEnabled:      globalCfg.Server.GzipEnabled(),
+		zstdEnabled:      globalCfg.Server.ZstdEnabled(),
 		maxResponseBytes: globalCfg.Server.MaxResponseBodyBytes,
 		maxTimeout:       globalCfg.Server.MaxTimeout,
 		snapshotSpoolDir: globalCfg.Server.SnapshotSpoolDir,
@@ -562,6 +577,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Cache lookup (GET only).
 	var cacheKey string
+	var generation uint64
 	var cachePolicy interface{ TTL() time.Duration }
 	if n.cache != nil && r.Method == http.MethodGet {
 		if p := n.cache.Policy(r.Method, r.URL.Path); p != nil {
@@ -576,6 +592,9 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				n.writeBody(w, r, entry.Status(), entry.Headers(), entry.Body(), entry)
 				return
 			}
+			var finish func()
+			generation, finish = n.cache.BeginFill(cacheKey)
+			defer finish()
 			n.observeCacheByMethod(r.Method, apiPath, "miss")
 		} else {
 			n.observeCacheByMethod(r.Method, apiPath, "bypass_policy")
@@ -639,14 +658,22 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// stays zero (a no-op) for those callers.
 	var cbTok upstream.CBToken
 	var releaseSnapshot func()
+	// Deduplicated callers share one body, so they also share one cache write.
+	cacheOnce := func(set func() *cache.Entry) *cache.Entry { return set() }
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		dedupKey := dedupKey(n.id, r.Method, r.URL, bodyBytes, cacheScope, acceptBinary)
+		if generation != 0 {
+			dedupKey += ":" + strconv.FormatUint(generation, 10)
+		}
 
 		type muxResult struct {
 			resp *http.Response
 			u    *upstream.Upstream
 			body []byte
+
+			cacheOnce sync.Once
+			entry     *cache.Entry
 		}
 
 		ch := n.inflight.DoChan(dedupKey, func() (val interface{}, err error) {
@@ -718,6 +745,10 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			resp = &cloned
 			u = mr.u
 			respBody, bodyBuffered = mr.body, true
+			cacheOnce = func(set func() *cache.Entry) *cache.Entry {
+				mr.cacheOnce.Do(func() { mr.entry = set() })
+				return mr.entry
+			}
 		} else {
 			execErr = fmt.Errorf("multiplexed request failed")
 		}
@@ -811,10 +842,17 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	settleTokenForStatus(cbTok, resp.StatusCode)
 
 	// Cache successful responses after the body has been read in full.
+	var entry *cache.Entry
 	if cachePolicy != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
 		representationMatches(acceptBinary, resp.Header) {
 		ttl := n.effectiveCacheTTL(cachePolicy.TTL(), r.URL.Path)
-		n.cache.Set(cacheKey, resp.StatusCode, resp.Header, respBody, ttl)
+		entry = cacheOnce(func() *cache.Entry {
+			return n.cache.SetIfCurrent(cacheKey, generation, resp.StatusCode, resp.Header, respBody, ttl)
+		})
+		// Only a packed entry adds a representation this response can reuse.
+		if entry.Packed() == nil {
+			entry = nil
+		}
 	}
 
 	duration := time.Since(start)
@@ -842,31 +880,120 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Ebeacon-Client-Type", ct)
 	}
 	copyEndToEndHeaders(w.Header(), resp.Header)
-	n.writeBody(w, r, resp.StatusCode, resp.Header, respBody, nil)
+	n.writeBody(w, r, resp.StatusCode, resp.Header, respBody, entry)
 }
 
-// writeBody writes status and body, gzip-encoding the body when the client
-// accepts it and the response is not already compressed. SSZ
+// writeBody writes status and body, encoding the body as zstd or gzip when
+// the client accepts it and the response is not already compressed. SSZ
 // (application/octet-stream) is skipped: binary payloads compress poorly and
 // CL clients requesting SSZ expect raw bytes without a transport re-encoding
-// step. A non-nil entry supplies its memoized compressed body.
+// step. A non-nil entry supplies its stored or memoized encodings; body may
+// be nil when the entry is packed.
 func (n *Network) writeBody(w http.ResponseWriter, r *http.Request, status int, hdr http.Header, body []byte, entry *cache.Entry) {
-	if !n.gzipEnabled || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
-		hdr.Get("Content-Encoding") != "" || len(body) <= 1024 ||
-		strings.EqualFold(hdr.Get("Content-Type"), "application/octet-stream") {
+	var packed []byte
+	size := len(body)
+	if entry != nil {
+		packed, size = entry.Packed(), entry.Size()
+	}
+	// A cache hit on a packed entry has no plain body to write.
+	plain := body != nil || packed == nil
+	encoding := n.contentEncoding(r, hdr, size)
+	if n.contentEncoding(encodingProbe, hdr, size) != "" {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	if encoding == "" {
 		w.WriteHeader(status)
-		w.Write(body) //nolint:errcheck
+		if plain {
+			w.Write(body) //nolint:errcheck
+		} else {
+			entry.WriteTo(w) //nolint:errcheck
+		}
 		return
 	}
-	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Encoding", encoding)
 	w.Header().Del("Content-Length")
-	w.WriteHeader(status)
 	// A second retained representation would escape the configured byte budget.
-	if entry != nil && n.cfg.Cache.MaxBytes == 0 && n.cfg.Cache.MaxEntryBytes == 0 {
+	memoize := entry != nil && packed == nil && n.cfg.Cache.MaxBytes == 0 && n.cfg.Cache.MaxEntryBytes == 0
+	switch {
+	case encoding == "zstd" && packed != nil:
+		w.Header().Set("Content-Length", strconv.Itoa(len(packed)))
+		w.WriteHeader(status)
+		w.Write(packed) //nolint:errcheck
+	case encoding == "zstd" && memoize:
+		w.WriteHeader(status)
+		w.Write(entry.ZstdBody()) //nolint:errcheck
+	case encoding == "zstd":
+		w.WriteHeader(status)
+		writeZstd(w, body)
+	case !plain:
+		w.WriteHeader(status)
+		gz := gzipPool.Get().(*gzip.Writer)
+		gz.Reset(w)
+		entry.WriteTo(gz) //nolint:errcheck
+		gz.Close()        //nolint:errcheck
+		gzipPool.Put(gz)
+	case memoize:
+		w.WriteHeader(status)
 		w.Write(entry.GzipBody(gzipBytes)) //nolint:errcheck
+	default:
+		w.WriteHeader(status)
+		writeGzip(w, body)
+	}
+}
+
+// contentEncoding picks the response coding for a body of size bytes. zstd
+// wins when the client accepts both.
+func (n *Network) contentEncoding(r *http.Request, hdr http.Header, size int) string {
+	if size <= 1024 || hdr.Get("Content-Encoding") != "" || representationMatches(true, hdr) {
+		return ""
+	}
+	accept := strings.Join(r.Header.Values("Accept-Encoding"), ",")
+	var gzipQ, zstdQ float64
+	if n.gzipEnabled {
+		gzipQ = encodingQuality(accept, "gzip")
+	}
+	if n.zstdEnabled {
+		zstdQ = encodingQuality(accept, "zstd")
+	}
+	if zstdQ > 0 && zstdQ >= gzipQ {
+		return "zstd"
+	}
+	if gzipQ > 0 {
+		return "gzip"
+	}
+	return ""
+}
+
+func encodingQuality(accept, coding string) float64 {
+	for part := range strings.SplitSeq(accept, ",") {
+		name, params, hasParams := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), coding) {
+			continue
+		}
+		if !hasParams {
+			return 1
+		}
+		k, v, _ := strings.Cut(params, "=")
+		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if strings.EqualFold(strings.TrimSpace(k), "q") && err == nil && q > 0 && q <= 1 {
+			return q
+		}
+		return 0
+	}
+	return 0
+}
+
+func writeZstd(w io.Writer, body []byte) {
+	if len(body) <= 1<<20 {
+		w.Write(cache.Zstd(body)) //nolint:errcheck
 		return
 	}
-	writeGzip(w, body)
+	zw := zstdPool.Get().(*zstd.Encoder)
+	zw.Reset(w)
+	zw.Write(body) //nolint:errcheck
+	zw.Close()     //nolint:errcheck
+	zw.Reset(nil)
+	zstdPool.Put(zw)
 }
 
 func writeGzip(w io.Writer, body []byte) {
@@ -1200,7 +1327,11 @@ func (n *Network) executeFS(ctx context.Context, r *http.Request, bodyBytes []by
 				// consensus compares bodies byte-wise, and per-node gzip
 				// output is not deterministic. It also keeps the winning
 				// (cached) body plain.
-				req.Header.Del("Accept-Encoding")
+				if n.gzipEnabled {
+					req.Header.Del("Accept-Encoding")
+				} else {
+					req.Header.Set("Accept-Encoding", "identity")
+				}
 				return req, nil
 			})
 			if err == nil {
@@ -1753,8 +1884,12 @@ func (n *Network) forward(ctx context.Context, u *upstream.Upstream, r *http.Req
 	}
 
 	// Request gzip from upstream if enabled and not SSE
-	if n.gzipEnabled && !isEventStream(r) {
-		req.Header.Set("Accept-Encoding", "gzip")
+	if !isEventStream(r) {
+		encoding := "identity"
+		if n.gzipEnabled {
+			encoding = "gzip"
+		}
+		req.Header.Set("Accept-Encoding", encoding)
 	}
 
 	// Append the immediate peer to the XFF chain, per convention. Appending
