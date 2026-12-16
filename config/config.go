@@ -69,10 +69,13 @@ type APIKeyConfig struct {
 }
 
 type ServerConfig struct {
-	Host       string        `yaml:"host"`
-	Port       int           `yaml:"port"`
-	MaxTimeout time.Duration `yaml:"maxTimeout"`
-	EnableGzip *bool         `yaml:"enableGzip"` // nil = true
+	MaxConcurrentSnapshots int           `yaml:"maxConcurrentSnapshots"`
+	SnapshotQueueTimeout   time.Duration `yaml:"snapshotQueueTimeout"`
+	SnapshotSpoolDir       string        `yaml:"snapshotSpoolDir"`
+	Host                   string        `yaml:"host"`
+	Port                   int           `yaml:"port"`
+	MaxTimeout             time.Duration `yaml:"maxTimeout"`
+	EnableGzip             *bool         `yaml:"enableGzip"` // nil = true
 	// MaxResponseBodyBytes caps how many bytes of an upstream response body
 	// (after gzip decompression) the proxy will buffer. Default 2 GiB.
 	MaxResponseBodyBytes int64 `yaml:"maxResponseBodyBytes"`
@@ -921,6 +924,9 @@ func validateServer(s ServerConfig) error {
 	}
 	if s.MaxTimeout <= 0 {
 		return fmt.Errorf("server.maxTimeout must be > 0")
+	}
+	if s.MaxConcurrentSnapshots < 0 || s.SnapshotQueueTimeout < 0 || s.SnapshotQueueTimeout >= s.MaxTimeout {
+		return fmt.Errorf("server snapshot concurrency and wait must be nonnegative and the wait shorter than maxTimeout")
 	}
 	if s.MaxResponseBodyBytes <= 0 {
 		return fmt.Errorf("server.maxResponseBodyBytes must be > 0")

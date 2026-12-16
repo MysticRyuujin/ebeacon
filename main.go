@@ -98,6 +98,7 @@ func main() {
 	// Collect all networks for the status API
 	allNetworks := make(map[string]*networkpkg.Network)
 	networks := make(map[string]*networkpkg.Network, len(cfg.Networks))
+	snapshots := networkpkg.NewSnapshotLimiter(cfg.Server)
 	for i := range cfg.Networks {
 		n, err := networkpkg.New(&cfg.Networks[i], cfg)
 		if err != nil {
@@ -108,6 +109,7 @@ func main() {
 			n.Pool().SetSharedState(sharedState)
 			n.Pool().StartStateSync() // seed finalized epoch before health monitoring starts
 		}
+		n.Snapshots = snapshots
 		n.Start(ctx)
 		networks[cfg.Networks[i].ID] = n
 		allNetworks[cfg.Networks[i].ID] = n

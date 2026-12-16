@@ -411,3 +411,24 @@ eBeacon was inspired by [eRPC](https://github.com/erpc/erpc) (Apache 2.0) and [D
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Snapshot memory and concurrency
+
+Full validator GETs and debug state GETs can return large responses.
+A status filter can still return most validators. Only a nonempty validator ID filter exempts a collection GET.
+eBeacon skips automatic head refreshes for these snapshots.
+
+- Set `server.maxConcurrentSnapshots` to 1 to allow one upstream snapshot fetch across all networks. The default is 0 (unlimited).
+  Cache hits and identical requests that share a fetch do not take another slot. The limiter disables hedging for these fetches.
+- Set `server.snapshotQueueTimeout` to 5s to wait for a slot. The default is 0 (no wait).
+  The queue holds one waiter per slot. A full queue or an expired wait returns HTTP 503 with `Retry-After`.
+- Set `server.snapshotSpoolDir` to a writable directory on disk to buffer successful snapshots before allocating the exact response size.
+  Leave it empty to keep the default in-memory reader. Allow up to `server.maxResponseBodyBytes` of free disk space per slot.
+  Avoid a memory-backed filesystem. Each response still needs one full buffer in RAM while clients read it.
+- For the memory driver, set `cache.maxBytes` per network and `cache.maxEntryBytes` per response. Zero disables each limit.
+  Both limits count allocated body capacity. They exclude headers, keys and in-flight responses.
+  Either limit disables retention of gzip copies, so gzip hits use more CPU. Monitor `ebeacon_cache_body_bytes` and process memory.
+
+Reserve memory for simultaneous cache entries across networks and slow clients.
+Set a container limit and a lower `GOMEMLIMIT` after a representative load test.
+The Go limit is soft. Snapshot slots cover upstream reads, not the lifetime of every client response.
