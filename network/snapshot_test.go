@@ -56,6 +56,11 @@ func TestSnapshotSpool(t *testing.T) {
 }
 
 func TestSnapshotQueue(t *testing.T) {
+	rejected := func(reason string) float64 {
+		return counterValue(t, "ebeacon_snapshot_rejections_total", map[string]string{"reason": reason})
+	}
+	before := rejected("timeout")
+	full := rejected("queue_full")
 	l := NewSnapshotLimiter(config.ServerConfig{MaxConcurrentSnapshots: 1, SnapshotQueueTimeout: 20 * time.Millisecond})
 	if !l.acquire(t.Context()) {
 		t.Fatal("first slot")
@@ -64,6 +69,14 @@ func TestSnapshotQueue(t *testing.T) {
 	if l.acquire(t.Context()) || time.Since(start) < l.wait {
 		t.Fatal("queue timeout")
 	}
+	if rejected("timeout") != before+1 {
+		t.Fatal("missing timeout metric")
+	}
+	l.waiting <- struct{}{}
+	if l.acquire(t.Context()) || rejected("queue_full") != full+1 {
+		t.Fatal("missing queue full metric")
+	}
+	<-l.waiting
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if l.acquire(ctx) {

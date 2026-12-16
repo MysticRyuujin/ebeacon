@@ -191,6 +191,15 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding gzip copies.",
 			ConstLabels: prometheus.Labels{"network": networkID},
 		}, func() float64 { mem.mu.Lock(); defer mem.mu.Unlock(); return float64(mem.used) })
+		promauto.NewCounterFunc(prometheus.CounterOpts{
+			Name:        "ebeacon_cache_rejected_entries_total",
+			Help:        "Memory cache insertions rejected because the body exceeds a byte limit.",
+			ConstLabels: prometheus.Labels{"network": networkID},
+		}, func() float64 {
+			mem.mu.Lock()
+			defer mem.mu.Unlock()
+			return float64(mem.rejected)
+		})
 		store = mem
 	}
 

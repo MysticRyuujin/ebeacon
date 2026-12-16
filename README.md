@@ -431,6 +431,11 @@ eBeacon skips automatic head refreshes for these snapshots.
   Both limits count allocated body capacity. They exclude headers, keys and in-flight responses.
   Either limit disables retention of gzip copies, so gzip hits use more CPU. Monitor `ebeacon_cache_body_bytes` and process memory.
 
+Monitor `ebeacon_snapshot_active`, `ebeacon_snapshot_waiting` and `ebeacon_snapshot_queue_wait_seconds` across networks.
+The counter `ebeacon_snapshot_rejections_total` separates disabled waits (`busy`), full queues (`queue_full`) and expired waits (`timeout`).
+The counter `ebeacon_cache_rejected_entries_total` counts bodies that exceed either byte limit per network. It excludes LRU evictions.
+
 Reserve memory for simultaneous cache entries across networks and slow clients.
+Each full validator POST holds its own response buffer until the client write ends.
 Set a container limit and a lower `GOMEMLIMIT` after a representative load test.
 The Go limit is soft. Snapshot slots cover upstream reads, not the lifetime of every client response.

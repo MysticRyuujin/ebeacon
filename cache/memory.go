@@ -13,6 +13,7 @@ type MemoryStore struct {
 	lru                           *list.List
 	maxSize                       int
 	maxBytes, maxEntryBytes, used int64
+	rejected                      uint64
 }
 
 // NewMemoryStore creates a MemoryStore with the given max entry count.
@@ -55,6 +56,7 @@ func (m *MemoryStore) Set(key string, entry *Entry, ttl time.Duration) {
 	}
 	size := int64(cap(entry.body))
 	if (m.maxEntryBytes > 0 && size > m.maxEntryBytes) || (m.maxBytes > 0 && size > m.maxBytes) {
+		m.rejected++
 		return
 	}
 	for m.lru.Len() >= m.maxSize || (m.maxBytes > 0 && size > m.maxBytes-m.used) {

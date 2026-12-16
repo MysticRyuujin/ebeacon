@@ -8,6 +8,18 @@ import (
 // Per-network request and cache metrics. Each Network curries the network
 // label once in New.
 var (
+	metricSnapshotActive = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "ebeacon_snapshot_active", Help: "Snapshot slots in use across networks.",
+	})
+	metricSnapshotWaiting = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "ebeacon_snapshot_waiting", Help: "Snapshot fetches waiting for a slot across networks.",
+	})
+	metricSnapshotWait = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name: "ebeacon_snapshot_queue_wait_seconds", Help: "Time spent in the snapshot queue, including expired and canceled waits.",
+	})
+	metricSnapshotRejected = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "ebeacon_snapshot_rejections_total", Help: "Snapshot fetches denied admission by the shared limiter.",
+	}, []string{"reason"})
 	metricSpoolFailures = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "ebeacon_snapshot_spool_failures_total",
 		Help: "Requests that failed because local snapshot storage was unavailable.",

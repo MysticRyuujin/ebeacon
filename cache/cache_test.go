@@ -256,6 +256,11 @@ func TestMemoryByteLimits(t *testing.T) {
 	if c.Get("c") != nil || m.used != 4 {
 		t.Fatal("oversize replacement")
 	}
+	m.maxEntryBytes = 0
+	put("big", 11)
+	if m.rejected != 2 || m.used != 4 {
+		t.Fatalf("rejected=%d bytes=%d", m.rejected, m.used)
+	}
 	put("a", 2)
 	if m.used != 2 {
 		t.Fatal("replacement double counted")

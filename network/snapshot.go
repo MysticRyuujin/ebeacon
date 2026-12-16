@@ -68,31 +68,45 @@ func NewSnapshotLimiter(s config.ServerConfig) *SnapshotLimiter {
 func (l *SnapshotLimiter) acquire(ctx context.Context) bool {
 	select {
 	case l.slots <- struct{}{}:
+		metricSnapshotActive.Inc()
 		return true
 	default:
 	}
 	if l.wait == 0 {
+		metricSnapshotRejected.WithLabelValues("busy").Inc()
 		return false
 	}
 	select {
 	case l.waiting <- struct{}{}:
-		defer func() { <-l.waiting }()
+		metricSnapshotWaiting.Inc()
+		start := time.Now()
+		defer func() {
+			<-l.waiting
+			metricSnapshotWaiting.Dec()
+			metricSnapshotWait.Observe(time.Since(start).Seconds())
+		}()
 	default:
+		metricSnapshotRejected.WithLabelValues("queue_full").Inc()
 		return false
 	}
 	timer := time.NewTimer(l.wait)
 	defer timer.Stop()
 	select {
 	case l.slots <- struct{}{}:
+		metricSnapshotActive.Inc()
 		return true
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
+		metricSnapshotRejected.WithLabelValues("timeout").Inc()
 		return false
 	}
 }
 
-func (l *SnapshotLimiter) release() { <-l.slots }
+func (l *SnapshotLimiter) release() {
+	<-l.slots
+	metricSnapshotActive.Dec()
+}
 
 // Spool unknown-length and decompressed responses before allocating the shared
 // cache body. Read backwards so each copied region can leave the file cache.
