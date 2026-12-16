@@ -11,12 +11,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/mysticryuujin/ebeacon/config"
 	"github.com/mysticryuujin/ebeacon/debuglog"
 	"github.com/mysticryuujin/ebeacon/upstream"
@@ -3534,5 +3536,167 @@ func TestNetwork_SelectedCandidatesCancelDuringBackoffNoLeak(t *testing.T) {
 			t.Fatalf("activeConns leaked after cancel-during-backoff: prune-a=%d prune-b=%d", a, b)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func unzstdString(t *testing.T, payload []byte) string {
+	t.Helper()
+	zr, err := zstd.NewReader(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("read zstd response: %v", err)
+	}
+	defer zr.Close()
+	body, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("decode zstd response: %v", err)
+	}
+	return string(body)
+}
+
+func TestNetwork_ZstdResponses(t *testing.T) {
+	payload := `{"data":"` + strings.Repeat("validator", 400) + `"}`
+	for _, tc := range []struct {
+		name          string
+		compressMin   int64
+		maxBytes      int64
+		disableZstd   bool
+		accept        string
+		wantEncoding  string
+		wantHitLength bool
+	}{
+		{name: "zstd preferred over gzip", accept: "gzip, deflate, br, zstd", wantEncoding: "zstd"},
+		{name: "zstd with byte limits", maxBytes: 1 << 20, accept: "zstd", wantEncoding: "zstd"},
+		{name: "zstd disabled", disableZstd: true, accept: "gzip, zstd", wantEncoding: "gzip"},
+		{name: "packed entry to zstd client", compressMin: 1024, accept: "zstd", wantEncoding: "zstd", wantHitLength: true},
+		{name: "packed entry to gzip client", compressMin: 1024, accept: "gzip", wantEncoding: "gzip"},
+		{name: "packed entry to plain client", compressMin: 1024},
+		{name: "packed entry with zstd disabled", compressMin: 1024, disableZstd: true, accept: "zstd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(payload))
+			}))
+			defer up.Close()
+
+			cfg := mustCfg(t, netID(t), up.URL, nil)
+			cfg.Networks[0].Cache.Enabled = true
+			cfg.Networks[0].Cache.CompressMinBytes = tc.compressMin
+			cfg.Networks[0].Cache.MaxBytes = tc.maxBytes
+			if tc.disableZstd {
+				cfg.Server.EnableZstd = new(bool)
+			}
+			n, err := New(&cfg.Networks[0], cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The first request is a miss, the next two are hits.
+			for i := range 3 {
+				req := httptest.NewRequest(http.MethodGet, "/eth/v1/node/version", nil)
+				if tc.accept != "" {
+					req.Header.Set("Accept-Encoding", tc.accept)
+				}
+				rec := httptest.NewRecorder()
+				n.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("request %d status: got %d", i, rec.Code)
+				}
+				if got := rec.Header().Get("Content-Encoding"); got != tc.wantEncoding {
+					t.Fatalf("request %d encoding: got %q want %q", i, got, tc.wantEncoding)
+				}
+				if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+					t.Fatalf("request %d Vary: got %q", i, got)
+				}
+				var got string
+				switch tc.wantEncoding {
+				case "zstd":
+					got = unzstdString(t, rec.Body.Bytes())
+				case "gzip":
+					got = gunzipString(t, rec.Body.Bytes())
+				default:
+					got = rec.Body.String()
+					if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(len(payload)) {
+						t.Fatalf("request %d plain Content-Length: got %q", i, cl)
+					}
+				}
+				if got != payload {
+					t.Fatalf("request %d body mismatch: got %d bytes want %d", i, len(got), len(payload))
+				}
+				if tc.wantHitLength {
+					if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+						t.Fatalf("request %d Content-Length: got %q want %d", i, cl, rec.Body.Len())
+					}
+				}
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("expected one upstream hit, got %d", hits.Load())
+			}
+		})
+	}
+}
+
+func TestNetwork_PackedCacheSkipsOctetStream(t *testing.T) {
+	want := bytes.Repeat([]byte{0xab, 0xcd, 0xef, 0x42}, 600)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(want)
+	}))
+	defer up.Close()
+
+	cfg := mustCfg(t, netID(t), up.URL, nil)
+	cfg.Networks[0].Cache.Enabled = true
+	cfg.Networks[0].Cache.CompressMinBytes = 1024
+	n, err := New(&cfg.Networks[0], cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/eth/v2/beacon/blocks/head", nil)
+		req.Header.Set("Accept", "application/octet-stream")
+		req.Header.Set("Accept-Encoding", "zstd")
+		rec := httptest.NewRecorder()
+		n.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("request %d: SSZ must stay unencoded, got %q", i, got)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), want) {
+			t.Fatalf("request %d: body mismatch", i)
+		}
+	}
+	for _, e := range n.cache.Entries(0, false) {
+		if e.BodySize != len(want) {
+			t.Fatalf("entry size: got %d want %d", e.BodySize, len(want))
+		}
+	}
+}
+
+func TestWriteZstdStreamsLargeBodies(t *testing.T) {
+	for _, size := range []int{2000, 3 << 20} {
+		body := bytes.Repeat([]byte("validator"), size/9)
+		var buf bytes.Buffer
+		writeZstd(&buf, body)
+		if got := unzstdString(t, buf.Bytes()); got != string(body) {
+			t.Fatalf("size %d: round trip mismatch", size)
+		}
+	}
+}
+
+func TestAcceptsEncoding(t *testing.T) {
+	for accept, want := range map[string]bool{
+		"zstd":                   true,
+		"gzip, deflate, zstd":    true,
+		"gzip;q=1.0, ZSTD;q=0.5": true,
+		"gzip, zstd;q=0":         false,
+		"gzip, zstd; q=0.0":      false,
+		"gzip, *":                false,
+		"zstdx":                  false,
+		"":                       false,
+	} {
+		if got := acceptsEncoding(accept, "zstd"); got != want {
+			t.Errorf("acceptsEncoding(%q): got %v want %v", accept, got, want)
+		}
 	}
 }

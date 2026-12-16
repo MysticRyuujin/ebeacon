@@ -76,6 +76,7 @@ type ServerConfig struct {
 	Port                   int           `yaml:"port"`
 	MaxTimeout             time.Duration `yaml:"maxTimeout"`
 	EnableGzip             *bool         `yaml:"enableGzip"` // nil = true
+	EnableZstd             *bool         `yaml:"enableZstd"` // nil = true
 	// MaxResponseBodyBytes caps how many bytes of an upstream response body
 	// (after gzip decompression) the proxy will buffer. Default 2 GiB.
 	MaxResponseBodyBytes int64 `yaml:"maxResponseBodyBytes"`
@@ -256,13 +257,15 @@ type HealthConfig struct {
 
 // CacheConfig controls per-network response caching.
 type CacheConfig struct {
-	MaxBytes      int64             `yaml:"maxBytes"`
-	MaxEntryBytes int64             `yaml:"maxEntryBytes"`
-	Enabled       bool              `yaml:"enabled"`
-	MaxSize       int               `yaml:"maxSize"`
-	Driver        string            `yaml:"driver"` // memory (default), redis
-	Redis         *RedisCacheConfig `yaml:"redis"`
-	Policies      []CachePolicy     `yaml:"policies"`
+	MaxBytes      int64 `yaml:"maxBytes"`
+	MaxEntryBytes int64 `yaml:"maxEntryBytes"`
+	// CompressMinBytes stores JSON bodies of at least this size as zstd. Zero disables it.
+	CompressMinBytes int64             `yaml:"compressMinBytes"`
+	Enabled          bool              `yaml:"enabled"`
+	MaxSize          int               `yaml:"maxSize"`
+	Driver           string            `yaml:"driver"` // memory (default), redis
+	Redis            *RedisCacheConfig `yaml:"redis"`
+	Policies         []CachePolicy     `yaml:"policies"`
 }
 
 // RedisConfig holds the Redis connection settings shared by the cache and
@@ -337,6 +340,11 @@ type UIConfig struct {
 	Enabled  bool        `yaml:"enabled"`
 	BasePath string      `yaml:"basePath"` // default /webui
 	Auth     *AuthConfig `yaml:"auth"`     // required when Enabled is true
+}
+
+// ZstdEnabled returns whether zstd response compression is enabled (default true).
+func (s ServerConfig) ZstdEnabled() bool {
+	return s.EnableZstd == nil || *s.EnableZstd
 }
 
 // GzipEnabled returns whether gzip compression is enabled (default true).
@@ -1030,10 +1038,10 @@ func validateNetwork(n *NetworkConfig, ctx string) error {
 			return fmt.Errorf("%s blockedPaths[%d]: invalid regex: %w", ctx, i, err)
 		}
 	}
-	if n.Cache.MaxBytes < 0 || n.Cache.MaxEntryBytes < 0 {
+	if n.Cache.MaxBytes < 0 || n.Cache.MaxEntryBytes < 0 || n.Cache.CompressMinBytes < 0 {
 		return fmt.Errorf("%s cache byte limits must be nonnegative", ctx)
 	}
-	if n.Cache.Driver == "redis" && (n.Cache.MaxBytes != 0 || n.Cache.MaxEntryBytes != 0) {
+	if n.Cache.Driver == "redis" && (n.Cache.MaxBytes != 0 || n.Cache.MaxEntryBytes != 0 || n.Cache.CompressMinBytes != 0) {
 		return fmt.Errorf("%s cache byte limits require the memory driver", ctx)
 	}
 	if n.Cache.MaxSize <= 0 {

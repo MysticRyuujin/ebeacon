@@ -54,7 +54,7 @@ func (m *MemoryStore) Set(key string, entry *Entry, ttl time.Duration) {
 	if el := m.items[key]; el != nil {
 		m.remove(el)
 	}
-	size := int64(cap(entry.body))
+	size := entry.retained()
 	if (m.maxEntryBytes > 0 && size > m.maxEntryBytes) || (m.maxBytes > 0 && size > m.maxBytes) {
 		m.rejected++
 		return
@@ -69,7 +69,7 @@ func (m *MemoryStore) Set(key string, entry *Entry, ttl time.Duration) {
 
 func (m *MemoryStore) remove(el *list.Element) {
 	e := el.Value.(*Entry)
-	m.used -= int64(cap(e.body))
+	m.used -= e.retained()
 	m.lru.Remove(el)
 	delete(m.items, e.key)
 }

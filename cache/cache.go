@@ -112,11 +112,16 @@ type Entry struct {
 	status  int
 	headers http.Header
 	body    []byte
+	// packed replaces body with a zstd frame; size is the body length it encodes.
+	packed  []byte
+	size    int
 	created time.Time
 	expires time.Time // zero = never expires
 
 	gzipOnce sync.Once
 	gzipBody []byte
+	zstdOnce sync.Once
+	zstdBody []byte
 }
 
 // Snapshot is a serializable view of a cached response entry.
@@ -141,6 +146,8 @@ type policy struct {
 type Cache struct {
 	store    Store
 	policies []policy
+	// packMinBytes is the smallest body stored as zstd; zero stores every body as is.
+	packMinBytes int64
 
 	metricHits   prometheus.Counter
 	metricMisses prometheus.Counter
@@ -188,7 +195,7 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 		mem := NewMemoryStore(cfg.MaxSize)
 		mem.maxBytes, mem.maxEntryBytes = cfg.MaxBytes, cfg.MaxEntryBytes
 		promauto.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding gzip copies.",
+			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding memoized gzip and zstd copies.",
 			ConstLabels: prometheus.Labels{"network": networkID},
 		}, func() float64 { mem.mu.Lock(); defer mem.mu.Unlock(); return float64(mem.used) })
 		promauto.NewCounterFunc(prometheus.CounterOpts{
@@ -204,8 +211,9 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 	}
 
 	c := &Cache{
-		store:    store,
-		policies: compiled,
+		store:        store,
+		policies:     compiled,
+		packMinBytes: cfg.CompressMinBytes,
 	}
 
 	c.metricHits = promauto.NewCounter(prometheus.CounterOpts{
@@ -259,16 +267,25 @@ func (c *Cache) Get(key string) *Entry {
 	return e
 }
 
-// Set stores a response under the given key with the given TTL.
-// TTL=0 means the entry never expires.
-func (c *Cache) Set(key string, status int, headers http.Header, body []byte, ttl time.Duration) {
+// Set stores a response under the given key with the given TTL and returns the
+// entry, which the store may have declined. TTL=0 means the entry never expires.
+func (c *Cache) Set(key string, status int, headers http.Header, body []byte, ttl time.Duration) *Entry {
 	now := time.Now()
 	e := &Entry{key: key, status: status, headers: headers.Clone(), body: body, created: now}
 	if ttl > 0 {
 		e.expires = now.Add(ttl)
 	}
+	// Binary and already encoded bodies are served as is, so packing them
+	// would only add a decode to every hit.
+	if c.packMinBytes > 0 && int64(len(body)) >= c.packMinBytes && headers.Get("Content-Encoding") == "" &&
+		!strings.HasPrefix(strings.ToLower(headers.Get("Content-Type")), "application/octet-stream") {
+		if z := Zstd(body); len(z) < len(body) {
+			e.body, e.packed, e.size = nil, z, len(body)
+		}
+	}
 	c.store.Set(key, e, ttl)
 	c.metricSize.Set(float64(c.store.Len()))
+	return e
 }
 
 // PromoteIf promotes all non-expired entries whose key satisfies fn to TTL=0
@@ -309,12 +326,16 @@ func (c *Cache) Entries(limit int, includeBody bool) []Snapshot {
 			Key:      entry.key,
 			Status:   entry.status,
 			Headers:  entry.headers.Clone(),
-			BodySize: len(entry.body),
+			BodySize: entry.Size(),
 			Created:  entry.created,
 			Expires:  entry.expires,
 		}
 		if includeBody {
 			snapshot.Body = entry.body
+			// The store hands back packed bodies as is, so the decode runs outside its lock.
+			if entry.packed != nil {
+				snapshot.Body, _ = zstdDecoder.DecodeAll(entry.packed, make([]byte, 0, entry.size))
+			}
 		}
 		out = append(out, snapshot)
 	}
@@ -329,7 +350,7 @@ func (c *Cache) Size() int {
 // Status returns the cached HTTP status.
 func (e *Entry) Status() int { return e.status }
 
-// Body returns the cached body bytes.
+// Body returns the cached body bytes. It is nil for a packed entry.
 func (e *Entry) Body() []byte { return e.body }
 
 // GzipBody returns the body compressed by compress. A memory-store entry is
@@ -346,18 +367,20 @@ func cloneEntry(e *Entry, includeBody bool) *Entry {
 	if e == nil {
 		return nil
 	}
-	body := e.body
-	if includeBody {
-		body = append([]byte(nil), e.body...)
-	}
-	return &Entry{
+	c := &Entry{
 		key:     e.key,
 		status:  e.status,
 		headers: e.headers.Clone(),
-		body:    body,
+		body:    e.body,
+		packed:  e.packed,
+		size:    e.size,
 		created: e.created,
 		expires: e.expires,
 	}
+	if includeBody && e.packed == nil {
+		c.body = append([]byte(nil), e.body...)
+	}
+	return c
 }
 
 // TTL returns how long this policy caches responses.

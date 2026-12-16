@@ -5,6 +5,7 @@ server:
   port: 5555
   maxTimeout: 60s
   enableGzip: true  # gzip compression for client responses > 1KB (default true)
+  enableZstd: true  # zstd for clients that send Accept-Encoding: zstd (default true)
   # Cap on buffered upstream response bodies after gzip decompression.
   # Large beacon states can approach 1 GiB as JSON; the cap bounds memory
   # against oversized or decompression-bomb responses. Default 2 GiB.
@@ -329,6 +330,9 @@ networks:
       # Either limit streams gzip on hits to avoid retaining compressed copies.
       # maxBytes: 268435456
       # maxEntryBytes: 33554432
+      # Store JSON bodies of at least this size as zstd. The byte limits then
+      # count the compressed size. Zero disables it. Memory driver only.
+      # compressMinBytes: 1048576
       maxSize: 4096     # max entries (LRU eviction)
       driver: memory    # memory | redis
       # redis:

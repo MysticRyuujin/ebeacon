@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"strings"
@@ -276,5 +277,49 @@ func TestMemoryByteLimits(t *testing.T) {
 		if m.used != 0 {
 			t.Fatal("expiry did not release bytes")
 		}
+	}
+}
+
+func TestPackedEntries(t *testing.T) {
+	body := bytes.Repeat([]byte(`{"validator":"0x00"}`), 200)
+	c, err := New(netLabel(t), config.CacheConfig{MaxBytes: 1024, CompressMinBytes: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := http.Header{"Content-Type": {"application/json"}}
+
+	e := c.Set("big", 200, h, body, 0)
+	if e.Packed() == nil || e.Body() != nil || e.Size() != len(body) {
+		t.Fatalf("large body must be packed: packed=%d size=%d", len(e.Packed()), e.Size())
+	}
+	// The raw body exceeds MaxBytes, so only the packed size can admit it.
+	got := c.Get("big")
+	if got == nil {
+		t.Fatal("packed entry must fit the byte budget")
+	}
+	if used := c.store.(*MemoryStore).used; used != int64(cap(e.Packed())) {
+		t.Fatalf("used: got %d want %d", used, cap(e.Packed()))
+	}
+	var buf bytes.Buffer
+	if _, err := got.WriteTo(&buf); err != nil || !bytes.Equal(buf.Bytes(), body) {
+		t.Fatalf("WriteTo: err=%v len=%d", err, buf.Len())
+	}
+
+	entries := c.Entries(0, true)
+	if len(entries) != 1 || entries[0].BodySize != len(body) || !bytes.Equal(entries[0].Body, body) {
+		t.Fatalf("snapshot must expose the decoded body")
+	}
+
+	if e := c.Set("small", 200, h, body[:100], 0); e.Packed() != nil {
+		t.Fatal("body below compressMinBytes must stay plain")
+	}
+	if e := c.Set("ssz", 200, http.Header{"Content-Type": {"application/octet-stream"}}, body[:1000], 0); e.Packed() != nil {
+		t.Fatal("octet-stream body must stay plain")
+	}
+	c.Delete("big")
+	c.Delete("small")
+	c.Delete("ssz")
+	if used := c.store.(*MemoryStore).used; used != 0 {
+		t.Fatalf("used after delete: got %d", used)
 	}
 }

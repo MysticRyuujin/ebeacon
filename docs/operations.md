@@ -340,8 +340,9 @@ Auth flags apply to all requests including the SSE connection:
 
 ## Cache Encoding Semantics
 
-- Cached responses are transport-encoding agnostic: a cached plain response can be served gzip-compressed, and a cached gzip-origin response can be served plain.
+- Cached responses are transport-encoding agnostic: a cached plain response can be served gzip-compressed or zstd-compressed, and a cached gzip-origin response can be served plain.
+- With `cache.compressMinBytes`, large JSON entries are stored as zstd. A zstd client receives the stored bytes. Other clients receive a decoded stream.
 - Cached responses are not representation-agnostic: JSON and `application/octet-stream` remain distinct cache entries.
 - `Accept` headers are parsed with q-values, so the beacon-API spec's recommended SSZ form (`application/octet-stream;q=1.0,application/json;q=0.9`) is keyed into the binary namespace. Concurrent JSON and SSZ requests for the same path never share an upstream response.
 - A response whose `Content-Type` contradicts the request's negotiated representation (e.g. an upstream returning SSZ to a JSON request) is served but never cached.
-- When validating cache behavior, compare decoded payloads for gzip/plain checks and raw bytes for octet-stream checks.
+- When validating cache behavior, compare decoded payloads for gzip/zstd/plain checks and raw bytes for octet-stream checks.
