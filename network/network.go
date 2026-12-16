@@ -803,7 +803,8 @@ func (n *Network) writeBody(w http.ResponseWriter, r *http.Request, status int, 
 	w.Header().Set("Content-Encoding", "gzip")
 	w.Header().Del("Content-Length")
 	w.WriteHeader(status)
-	if entry != nil {
+	// A second retained representation would escape the configured byte budget.
+	if entry != nil && n.cfg.Cache.MaxBytes == 0 && n.cfg.Cache.MaxEntryBytes == 0 {
 		w.Write(entry.GzipBody(gzipBytes)) //nolint:errcheck
 		return
 	}

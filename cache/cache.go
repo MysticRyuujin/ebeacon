@@ -185,7 +185,13 @@ func New(networkID string, cfg config.CacheConfig) (*Cache, error) {
 		}
 		store = rs
 	default:
-		store = NewMemoryStore(cfg.MaxSize)
+		mem := NewMemoryStore(cfg.MaxSize)
+		mem.maxBytes, mem.maxEntryBytes = cfg.MaxBytes, cfg.MaxEntryBytes
+		promauto.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "ebeacon_cache_body_bytes", Help: "Allocated capacity of response bodies in the memory cache, excluding gzip copies.",
+			ConstLabels: prometheus.Labels{"network": networkID},
+		}, func() float64 { mem.mu.Lock(); defer mem.mu.Unlock(); return float64(mem.used) })
+		store = mem
 	}
 
 	c := &Cache{

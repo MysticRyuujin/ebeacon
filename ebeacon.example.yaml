@@ -319,6 +319,10 @@ networks:
 
     cache:
       enabled: true
+      # Optional memory cache limits per network. Zero disables each limit.
+      # Either limit streams gzip on hits to avoid retaining compressed copies.
+      # maxBytes: 268435456
+      # maxEntryBytes: 33554432
       maxSize: 4096     # max entries (LRU eviction)
       driver: memory    # memory | redis
       # redis:

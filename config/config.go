@@ -253,11 +253,13 @@ type HealthConfig struct {
 
 // CacheConfig controls per-network response caching.
 type CacheConfig struct {
-	Enabled  bool              `yaml:"enabled"`
-	MaxSize  int               `yaml:"maxSize"`
-	Driver   string            `yaml:"driver"` // memory (default), redis
-	Redis    *RedisCacheConfig `yaml:"redis"`
-	Policies []CachePolicy     `yaml:"policies"`
+	MaxBytes      int64             `yaml:"maxBytes"`
+	MaxEntryBytes int64             `yaml:"maxEntryBytes"`
+	Enabled       bool              `yaml:"enabled"`
+	MaxSize       int               `yaml:"maxSize"`
+	Driver        string            `yaml:"driver"` // memory (default), redis
+	Redis         *RedisCacheConfig `yaml:"redis"`
+	Policies      []CachePolicy     `yaml:"policies"`
 }
 
 // RedisConfig holds the Redis connection settings shared by the cache and
@@ -1021,6 +1023,12 @@ func validateNetwork(n *NetworkConfig, ctx string) error {
 		if _, err := regexp.Compile(pattern); err != nil {
 			return fmt.Errorf("%s blockedPaths[%d]: invalid regex: %w", ctx, i, err)
 		}
+	}
+	if n.Cache.MaxBytes < 0 || n.Cache.MaxEntryBytes < 0 {
+		return fmt.Errorf("%s cache byte limits must be nonnegative", ctx)
+	}
+	if n.Cache.Driver == "redis" && (n.Cache.MaxBytes != 0 || n.Cache.MaxEntryBytes != 0) {
+		return fmt.Errorf("%s cache byte limits require the memory driver", ctx)
 	}
 	if n.Cache.MaxSize <= 0 {
 		return fmt.Errorf("%s cache.maxSize must be > 0", ctx)
