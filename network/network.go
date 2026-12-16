@@ -1195,7 +1195,7 @@ func (n *Network) executeSelectedCandidatesFS(ctx context.Context, r *http.Reque
 // be part of the key: SSZ and JSON requests for the same path are different
 // representations and must not share one upstream response.
 func dedupKey(networkID, method string, u *url.URL, body []byte, scope string, acceptBinary bool) string {
-	key := networkID + ":" + method + ":" + pathAndQueryForUpstream(u)
+	key := networkID + ":" + method + ":" + pathAndQueryForUpstream(method, u)
 	if len(body) > 0 {
 		h := sha256.Sum256(body)
 		key += ":" + fmt.Sprintf("%x", h[:8])
@@ -1935,7 +1935,7 @@ func newUpstreamRequest(ctx context.Context, u *upstream.Upstream, method string
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u.URL+pathAndQueryForUpstream(r.URL), reader)
+	req, err := http.NewRequestWithContext(ctx, method, u.URL+pathAndQueryForUpstream(method, r.URL), reader)
 	if err != nil {
 		return nil, err
 	}
@@ -2079,7 +2079,7 @@ func pathAndQueryForCache(u *url.URL) string {
 	if u.RawQuery == "" {
 		return path
 	}
-	q := forwardableQuery(u)
+	q := forwardableQuery(http.MethodGet, u)
 	// Default node cache policies don't use arbitrary query args; drop all query
 	// params to prevent cache-key explosion via random noise. /node/peers is the
 	// exception: its spec-defined state/direction filters change the response,
@@ -2118,7 +2118,7 @@ func upstreamDirective(r *http.Request) string {
 	return ""
 }
 
-func pathAndQueryForUpstream(u *url.URL) string {
+func pathAndQueryForUpstream(method string, u *url.URL) string {
 	// EscapedPath keeps percent-encoded segment content (%2F, %3F, %23)
 	// intact; the decoded path would be re-parsed by the outbound request
 	// and change which resource the upstream sees.
@@ -2129,18 +2129,42 @@ func pathAndQueryForUpstream(u *url.URL) string {
 	if u.RawQuery == "" {
 		return path
 	}
-	if enc := forwardableQuery(u).Encode(); enc != "" {
+	if enc := forwardableQuery(method, u).Encode(); enc != "" {
 		return path + "?" + enc
 	}
 	return path
 }
 
-// forwardableQuery returns the query without eBeacon-internal parameters.
-func forwardableQuery(u *url.URL) url.Values {
+var validatorIDQueryPath = regexp.MustCompile(`^/eth/v[0-9]+/beacon/states/[^/]+/(validators|validator_balances)/?$`)
+
+// forwardableQuery removes internal parameters and normalizes validator filters.
+func forwardableQuery(method string, u *url.URL) url.Values {
 	q := u.Query()
 	q.Del("secret")
 	q.Del("use-upstream")
 	q.Del("token")
+	// Some clients treat a percent-encoded comma as part of one ID.
+	values := q["id"]
+	if method != http.MethodGet || len(values) == 0 || !validatorIDQueryPath.MatchString(u.EscapedPath()) {
+		return q
+	}
+	count := len(values)
+	for _, value := range values {
+		count += strings.Count(value, ",")
+	}
+	if count == len(values) {
+		return q
+	}
+	ids := make([]string, 0, count)
+	for _, value := range values {
+		for id := range strings.SplitSeq(value, ",") {
+			if id == "" {
+				return q
+			}
+			ids = append(ids, id)
+		}
+	}
+	q["id"] = ids
 	return q
 }
 

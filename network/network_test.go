@@ -3764,3 +3764,75 @@ func TestPurgeDuringFill(t *testing.T) {
 		t.Fatal("old fill overwrote fresh response")
 	}
 }
+
+func TestValidatorIDQueries(t *testing.T) {
+	pubkey := "0x" + strings.Repeat("ab", 48)
+	for _, endpoint := range []string{"validators", "validator_balances"} {
+		t.Run(endpoint, func(t *testing.T) {
+			path := "/eth/v1/beacon/states/head/" + endpoint
+			want := "id=1&id=" + pubkey + "&id=1&id=2&status=active%2Cpending"
+			var hits atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.URL.RawQuery != want {
+					t.Errorf("upstream query = %q, want %q", r.URL.RawQuery, want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			}))
+			defer up.Close()
+			id := netID(t)
+			cfg := mustCfg(t, id, up.URL, nil)
+			cfg.Networks[0].Cache.Enabled = true
+			n, err := New(&cfg.Networks[0], cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var key string
+			for i, query := range []string{
+				"id=1%2C" + pubkey + "&id=1,2&status=active,pending&secret=ignored",
+				"id=1," + pubkey + ",1,2&status=active%2Cpending",
+				want,
+			} {
+				req := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
+				got := dedupKey(id, req.Method, req.URL, nil, "", false)
+				if i == 0 {
+					key = got
+				} else if got != key {
+					t.Fatalf("different dedup key: %q", got)
+				}
+				rec := httptest.NewRecorder()
+				n.ServeHTTP(rec, req)
+				if rec.Code != 200 || (i > 0 && rec.Header().Get("X-Ebeacon-Cache") != "HIT") {
+					t.Fatalf("request %d: %d %v", i, rec.Code, rec.Header())
+				}
+				if req.URL.RawQuery != query {
+					t.Fatal("mutated caller query")
+				}
+			}
+			if hits.Load() != 1 {
+				t.Fatal("equivalent queries did not share cache")
+			}
+		})
+	}
+}
+
+func TestValidatorIDQueryScope(t *testing.T) {
+	const base = "/eth/v1/beacon/states/123/"
+	for _, tc := range []struct{ method, path, query, want string }{
+		{"GET", "validators/", "id=2%2c1", "id=2&id=1"},
+		{"GET", "validators", "id=1&id=2,1&id=3", "id=1&id=2&id=1&id=3"},
+		{"GET", "validators", "id=1,,2", "id=1%2C%2C2"},
+		{"GET", "validators", "id=1%252C2", "id=1%252C2"},
+		{"GET", "validators", "status=active,pending", "status=active%2Cpending"},
+		{"GET", "validators", "", ""},
+		{"GET", "validators/1", "id=1,2", "id=1%2C2"},
+		{"GET", "committees", "id=1,2", "id=1%2C2"},
+		{"POST", "validators", "id=1,2", "id=1%2C2"},
+	} {
+		u := &url.URL{Path: base + tc.path, RawQuery: tc.query}
+		if got := forwardableQuery(tc.method, u).Encode(); got != tc.want {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
