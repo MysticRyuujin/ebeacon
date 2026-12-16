@@ -27,7 +27,7 @@ func TestSnapshotClassification(t *testing.T) {
 		{"/eth/v2/debug/beacon/states/finalized", "id=1", true},
 		{"/eth/v1/beacon/states/head/pending_deposits", "", false},
 	} {
-		if isSnapshot("GET", tc.path, tc.query) != tc.want {
+		if isSnapshot("GET", tc.path, tc.query, nil) != tc.want {
 			t.Errorf("%s?%s", tc.path, tc.query)
 		}
 	}
@@ -123,8 +123,21 @@ func TestSnapshotAcrossNetworks(t *testing.T) {
 		t.Fatal("missing retry delay")
 	}
 	get(b, snapshotPath+"?id=1", 200)
+	post := func(payload string, status int) {
+		rec := httptest.NewRecorder()
+		b.ServeHTTP(rec, httptest.NewRequest("POST", snapshotPath, bytes.NewBufferString(payload)))
+		if rec.Code != status {
+			t.Fatalf("POST %s: %d", payload, rec.Code)
+		}
+	}
+	post(`{"ids":[]}`, 503)
+	post(`{"ids":["1"]}`, 200)
 	limiter.release()
-	if err := a.populateCacheKey(t.Context(), a.id+":GET:"+snapshotPath, nil); err != nil || calls.Load() != 2 {
+	if err := a.populateCacheKey(t.Context(), a.id+":GET:"+snapshotPath, nil); err != nil || calls.Load() != 3 {
 		t.Fatalf("unexpected refresh: %v calls=%d", err, calls.Load())
 	}
+	post("{}", 200)
+	b.snapshotSpoolDir = t.TempDir() + "/missing"
+	post("{}", 500)
+	get(b, snapshotPath, 500)
 }

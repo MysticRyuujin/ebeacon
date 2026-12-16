@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,13 @@ var (
 	errSpool        = errors.New("snapshot spool")
 )
 
-func isSnapshot(method, path, query string) bool {
+func isSnapshot(method, path, query string, body []byte) bool {
+	if method == http.MethodPost && validatorSet.MatchString(path) {
+		var filter struct {
+			IDs []string `json:"ids"`
+		}
+		return json.Unmarshal(body, &filter) != nil || len(filter.IDs) == 0
+	}
 	if method != http.MethodGet {
 		return false
 	}

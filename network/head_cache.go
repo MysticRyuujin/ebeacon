@@ -93,7 +93,7 @@ func (n *Network) populateCacheKey(ctx context.Context, key string, source *upst
 		return nil
 	}
 
-	if _, query, _ := strings.Cut(parsed.pathQuery, "?"); isSnapshot(parsed.method, parsed.path, query) {
+	if _, query, _ := strings.Cut(parsed.pathQuery, "?"); isSnapshot(parsed.method, parsed.path, query, nil) {
 		return nil
 	}
 	policy := n.cache.Policy(parsed.method, parsed.path)

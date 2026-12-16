@@ -414,14 +414,14 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 ### Snapshot memory and concurrency
 
-Full validator GETs and debug state GETs can return large responses.
+Full validator GETs and POSTs and debug state GETs can return large responses.
 A status filter can still return most validators. Only a nonempty validator ID filter exempts a collection GET.
 eBeacon skips automatic head refreshes for these snapshots.
 
 - Set `server.maxConcurrentSnapshots` to 1 to allow one upstream snapshot fetch across all networks. The default is 0 (unlimited).
   Cache hits and identical requests that share a fetch do not take another slot. The limiter disables hedging for these fetches.
 - Set `server.snapshotQueueTimeout` to 5s to wait for a slot. The default is 0 (no wait).
-  The queue holds one waiter per slot. A full queue or an expired wait returns HTTP 503 with `Retry-After`.
+  A slow fetch can delay another network. The queue holds one waiter per slot. A full queue or an expired wait returns HTTP 503 with `Retry-After`.
 - Set `server.snapshotSpoolDir` to a writable directory on disk to buffer successful snapshots before allocating the exact response size.
   Leave it empty to keep the default in-memory reader. Allow up to `server.maxResponseBodyBytes` of free disk space per slot.
   Avoid a memory-backed filesystem. Each response still needs one full buffer in RAM while clients read it.

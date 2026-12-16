@@ -608,7 +608,17 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Determine effective failsafe for this request (per-method overrides).
 	fs := n.effectiveFailsafe(r.Method, r.URL.Path)
-	snapshot := isSnapshot(r.Method, r.URL.Path, r.URL.RawQuery)
+	snapshot := isSnapshot(r.Method, r.URL.Path, r.URL.RawQuery, bodyBytes)
+	readBody := func(resp *http.Response) ([]byte, error) {
+		if snapshot && n.snapshotSpoolDir != "" && resp.StatusCode == http.StatusOK {
+			return readSnapshot(resp, n.maxResponseBytes, n.snapshotSpoolDir)
+		}
+		return readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+	}
+	spoolFailure := func(err error) {
+		slog.Error("snapshot spool failed", "network", n.id, "err", err)
+		reject(http.StatusInternalServerError, "snapshot storage unavailable")
+	}
 	if snapshot && n.Snapshots != nil {
 		fs.Hedge = nil
 	}
@@ -664,12 +674,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			defer resp.Body.Close() //nolint:errcheck
-			var body []byte
-			if snapshot && n.snapshotSpoolDir != "" && resp.StatusCode == http.StatusOK {
-				body, err = readSnapshot(resp, n.maxResponseBytes, n.snapshotSpoolDir)
-			} else {
-				body, err = readAndFinalizeResponseBody(resp, n.maxResponseBytes)
-			}
+			body, err := readBody(resp)
 			if errors.Is(err, errSpool) {
 				tok.Release()
 				return nil, err
@@ -713,10 +718,23 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			execErr = fmt.Errorf("multiplexed request failed")
 		}
 	} else {
-		resp, u, cbTok, execErr = n.executeFS(r.Context(), r, bodyBytes, preferID, requiredSelector, fs, apiPath)
+		if snapshot && n.Snapshots != nil {
+			if !n.Snapshots.acquire(r.Context()) {
+				execErr = errSnapshotBusy
+			} else {
+				defer n.Snapshots.release()
+			}
+		}
+		if execErr == nil {
+			resp, u, cbTok, execErr = n.executeFS(r.Context(), r, bodyBytes, preferID, requiredSelector, fs, apiPath)
+		}
 	}
 
 	if execErr != nil {
+		if errors.Is(execErr, errSpool) {
+			spoolFailure(execErr)
+			return
+		}
 		if errors.Is(execErr, errSnapshotBusy) {
 			w.Header().Set("Retry-After", "2")
 			reject(http.StatusServiceUnavailable, "snapshot capacity exhausted")
@@ -752,7 +770,12 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var err error
 	if !bodyBuffered {
-		respBody, err = readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+		respBody, err = readBody(resp)
+		if errors.Is(err, errSpool) {
+			cbTok.Release()
+			spoolFailure(err)
+			return
+		}
 	}
 	if err != nil {
 		slog.Error("failed to read upstream response body",
