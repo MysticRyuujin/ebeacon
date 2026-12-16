@@ -340,6 +340,8 @@ Auth flags apply to all requests including the SSE connection:
 
 ## Cache Encoding Semantics
 
+- For GET requests to `/eth/v1/beacon/states/{state_id}/validators` and `validator_balances`, eBeacon forwards each validator ID as a separate `id` parameter.
+  `id=1,2`, `id=1%2C2` and `id=1&id=2` share a cache key and an upstream request when concurrent. Order and duplicates are preserved.
 - Cached responses are transport-encoding agnostic: a cached plain response can be served gzip-compressed or zstd-compressed, and a cached gzip-origin response can be served plain.
 - With `cache.compressMinBytes`, large JSON entries are stored as zstd. A zstd client receives the stored bytes. Other clients receive a decoded stream.
 - Cached responses are not representation-agnostic: JSON and `application/octet-stream` remain distinct cache entries.
