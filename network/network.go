@@ -1327,7 +1327,11 @@ func (n *Network) executeFS(ctx context.Context, r *http.Request, bodyBytes []by
 				// consensus compares bodies byte-wise, and per-node gzip
 				// output is not deterministic. It also keeps the winning
 				// (cached) body plain.
-				req.Header.Del("Accept-Encoding")
+				if n.gzipEnabled {
+					req.Header.Del("Accept-Encoding")
+				} else {
+					req.Header.Set("Accept-Encoding", "identity")
+				}
 				return req, nil
 			})
 			if err == nil {
