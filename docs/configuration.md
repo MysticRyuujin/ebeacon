@@ -96,7 +96,7 @@ server:
 
 `maxTimeout` drives request timeout policy ceilings and contributes to HTTP server write timeout. It also bounds multiplexed request executions, which run detached from any single client's connection.
 
-`enableZstd` lets eBeacon answer `Accept-Encoding: zstd` with zstd. eBeacon prefers zstd when a client accepts both zstd and gzip. Requests to upstreams still use gzip.
+`enableZstd` lets eBeacon answer `Accept-Encoding: zstd` with zstd. eBeacon prefers zstd when gzip and zstd have equal quality values. Upstream requests use gzip when enabled and identity otherwise.
 
 `maxResponseBodyBytes` caps how much of an upstream response body (after gzip decompression) eBeacon buffers. Large beacon states can approach 1 GiB as JSON; the cap bounds memory against oversized or decompression-bomb responses from a misbehaving upstream. Over-limit responses surface to the client as `502`.
 

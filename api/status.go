@@ -279,6 +279,10 @@ func (s *StatusAPI) listCacheEntries(w http.ResponseWriter, r *http.Request) {
 	// Hard cap to avoid very large responses; client-side search/pagination handles the rest.
 	const maxEntries = 2000
 
+	budget := 0
+	if includeBody {
+		budget = 1 << 20
+	}
 	var all []cacheEntryInfo
 	for id, n := range s.Networks {
 		if networkFilter != "" && id != networkFilter {
@@ -288,10 +292,8 @@ func (s *StatusAPI) listCacheEntries(w http.ResponseWriter, r *http.Request) {
 		if c == nil {
 			continue
 		}
-		for _, entry := range c.Entries(0, includeBody) {
-			if keyFilter != "" && entry.Key != keyFilter {
-				continue
-			}
+		for _, entry := range c.Preview(maxEntries-len(all), keyFilter, budget) {
+			budget -= len(entry.Body)
 			item := cacheEntryInfo{
 				Network:     id,
 				Key:         entry.Key,

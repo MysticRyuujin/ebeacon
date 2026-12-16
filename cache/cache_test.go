@@ -323,3 +323,46 @@ func TestPackedEntries(t *testing.T) {
 		t.Fatalf("used after delete: got %d", used)
 	}
 }
+
+func TestPackedPreviewBudget(t *testing.T) {
+	c, err := New(netLabel(t), config.CacheConfig{CompressMinBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("a"), 1024)
+	for _, key := range []string{"one", "two"} {
+		c.Set(key, 200, nil, body, 0)
+	}
+	got := c.Preview(1, "one", len(body))
+	if len(got) != 1 || got[0].Key != "one" || !bytes.Equal(got[0].Body, body) {
+		t.Fatal("filter must precede limit and decode")
+	}
+	got = c.Preview(0, "", len(body))
+	if len(got) != 2 || len(got[0].Body) != len(body) || got[1].Body != nil || got[1].BodySize != len(body) {
+		t.Fatal("budget must cover the whole response")
+	}
+}
+
+func TestFillInvalidation(t *testing.T) {
+	c, err := New(netLabel(t), config.CacheConfig{CompressMinBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, finish := c.BeginFill("head")
+	other, done := c.BeginFill("other")
+	defer done()
+	c.PurgeCollect(func(k string) bool { return k == "head" })
+	fresh, end := c.BeginFill("head")
+	defer end()
+	body := bytes.Repeat([]byte("x"), 2048)
+	c.SetIfCurrent("head", old, 200, nil, body, 0)
+	finish()
+	if c.Get("head") != nil {
+		t.Fatal("purged fill restored")
+	}
+	c.SetIfCurrent("head", fresh, 200, nil, body, 0)
+	c.SetIfCurrent("other", other, 200, nil, body, 0)
+	if c.Get("head") == nil || c.Get("other") == nil {
+		t.Fatal("valid fill lost")
+	}
+}

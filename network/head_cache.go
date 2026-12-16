@@ -123,6 +123,9 @@ func (n *Network) populateCacheKey(ctx context.Context, key string, source *upst
 		preferID = source.ID
 	}
 
+	cacheKey := buildCacheKey(n.id, req, parsed.scope)
+	generation, finish := n.cache.BeginFill(cacheKey)
+	defer finish()
 	resp, _, cbTok, err := n.executeFS(
 		ctx,
 		req,
@@ -160,6 +163,6 @@ func (n *Network) populateCacheKey(ctx context.Context, key string, source *upst
 	}
 
 	ttl := n.effectiveCacheTTL(policy.TTL(), parsed.path)
-	n.cache.Set(buildCacheKey(n.id, req, parsed.scope), resp.StatusCode, resp.Header, body, ttl)
+	n.cache.SetIfCurrent(cacheKey, generation, resp.StatusCode, resp.Header, body, ttl)
 	return nil
 }

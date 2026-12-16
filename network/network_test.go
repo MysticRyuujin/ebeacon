@@ -3564,6 +3564,8 @@ func TestNetwork_ZstdResponses(t *testing.T) {
 		wantEncoding  string
 		wantHitLength bool
 	}{
+		{name: "gzip preferred", accept: "gzip;q=1, zstd;q=0.1", wantEncoding: "gzip", compressMin: 1024},
+		{name: "uppercase rejection", accept: "gzip, zstd;Q=0", wantEncoding: "gzip"},
 		{name: "zstd preferred over gzip", accept: "gzip, deflate, br, zstd", wantEncoding: "zstd"},
 		{name: "zstd with byte limits", maxBytes: 1 << 20, accept: "zstd", wantEncoding: "zstd"},
 		{name: "zstd disabled", disableZstd: true, accept: "gzip, zstd", wantEncoding: "gzip"},
@@ -3695,8 +3697,70 @@ func TestAcceptsEncoding(t *testing.T) {
 		"zstdx":                  false,
 		"":                       false,
 	} {
-		if got := acceptsEncoding(accept, "zstd"); got != want {
+		if got := encodingQuality(accept, "zstd") > 0; got != want {
 			t.Errorf("acceptsEncoding(%q): got %v want %v", accept, got, want)
 		}
+	}
+}
+
+func TestPurgeDuringFill(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			t.Error("client coding forwarded upstream")
+		}
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			_, _ = w.Write([]byte("old"))
+			return
+		}
+		_, _ = w.Write([]byte(strings.Repeat("fresh", 500)))
+	}))
+	defer up.Close()
+	cfg := mustCfg(t, netID(t), up.URL, nil)
+	cfg.Server.EnableGzip = new(bool)
+	cfg.Networks[0].Cache.Enabled = true
+	cfg.Networks[0].Cache.CompressMinBytes = 1
+	n, err := New(&cfg.Networks[0], cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(encoding string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/eth/v1/node/version", nil)
+		r.Header.Set("Accept-Encoding", encoding)
+		rec := httptest.NewRecorder()
+		n.ServeHTTP(rec, r)
+		return rec
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); fetch("zstd") }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("no upstream request")
+	}
+	n.cache.PurgeCollect(func(string) bool { return true })
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() { second <- fetch("zstd") }()
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-second:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("joined purged request")
+	}
+	close(release)
+	<-done
+	want := strings.Repeat("fresh", 500)
+	if unzstdString(t, rec.Body.Bytes()) != want {
+		t.Fatal("wrong fresh response")
+	}
+	hit := fetch("")
+	if hit.Header().Get("X-Ebeacon-Cache") != "HIT" || hit.Body.String() != want || calls.Load() != 2 {
+		t.Fatal("old fill overwrote fresh response")
 	}
 }

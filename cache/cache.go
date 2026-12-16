@@ -142,10 +142,18 @@ type policy struct {
 	methods map[string]bool
 }
 
+type fill struct {
+	generation uint64
+	users      int
+}
+
 // Cache is a concurrent LRU cache keyed by request signature.
 type Cache struct {
-	store    Store
-	policies []policy
+	fillsMu    sync.RWMutex
+	fills      map[string]*fill
+	generation uint64
+	store      Store
+	policies   []policy
 	// packMinBytes is the smallest body stored as zstd; zero stores every body as is.
 	packMinBytes int64
 
@@ -267,9 +275,41 @@ func (c *Cache) Get(key string) *Entry {
 	return e
 }
 
+// BeginFill tracks invalidation even when a miss has no stored entry yet.
+// Call finish after the request completes, including on error.
+func (c *Cache) BeginFill(key string) (generation uint64, finish func()) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	if c.fills == nil {
+		c.fills = make(map[string]*fill)
+	}
+	f := c.fills[key]
+	if f == nil {
+		c.generation++
+		f = &fill{generation: c.generation}
+		c.fills[key] = f
+	}
+	f.users++
+	return f.generation, func() {
+		c.fillsMu.Lock()
+		defer c.fillsMu.Unlock()
+		f.users--
+		if f.users == 0 && c.fills[key] == f {
+			delete(c.fills, key)
+		}
+	}
+}
+
 // Set stores a response under the given key with the given TTL and returns the
 // entry, which the store may have declined. TTL=0 means the entry never expires.
 func (c *Cache) Set(key string, status int, headers http.Header, body []byte, ttl time.Duration) *Entry {
+	generation, finish := c.BeginFill(key)
+	defer finish()
+	return c.SetIfCurrent(key, generation, status, headers, body, ttl)
+}
+
+// SetIfCurrent returns the prepared response even if a purge prevented storage.
+func (c *Cache) SetIfCurrent(key string, generation uint64, status int, headers http.Header, body []byte, ttl time.Duration) *Entry {
 	now := time.Now()
 	e := &Entry{key: key, status: status, headers: headers.Clone(), body: body, created: now}
 	if ttl > 0 {
@@ -282,6 +322,11 @@ func (c *Cache) Set(key string, status int, headers http.Header, body []byte, tt
 		if z := Zstd(body); len(z) < len(body) {
 			e.body, e.packed, e.size = nil, z, len(body)
 		}
+	}
+	c.fillsMu.RLock()
+	defer c.fillsMu.RUnlock()
+	if f := c.fills[key]; f == nil || f.generation != generation {
+		return e
 	}
 	c.store.Set(key, e, ttl)
 	c.metricSize.Set(float64(c.store.Len()))
@@ -296,6 +341,9 @@ func (c *Cache) PromoteIf(fn func(key string) bool) int {
 
 // Delete removes an entry from the cache.
 func (c *Cache) Delete(key string) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	delete(c.fills, key)
 	c.store.Delete(key)
 	c.metricSize.Set(float64(c.store.Len()))
 }
@@ -303,12 +351,22 @@ func (c *Cache) Delete(key string) {
 // PurgeCollect removes all non-expired entries whose key satisfies fn, returns
 // the number of entries deleted and the keys that were purged.
 func (c *Cache) PurgeCollect(fn func(key string) bool) (int, []string) {
+	c.fillsMu.Lock()
+	defer c.fillsMu.Unlock()
+	for key := range c.fills {
+		if fn(key) {
+			delete(c.fills, key)
+		}
+	}
 	var keys []string
 	for _, key := range c.store.Keys() {
 		if fn(key) {
-			c.Delete(key)
+			c.store.Delete(key)
 			keys = append(keys, key)
 		}
+	}
+	if len(keys) > 0 {
+		c.metricSize.Set(float64(c.store.Len()))
 	}
 	return len(keys), keys
 }
@@ -316,10 +374,23 @@ func (c *Cache) PurgeCollect(fn func(key string) bool) (int, []string) {
 // Entries returns up to limit cached entries as snapshots. limit <= 0 means all available entries.
 // Bodies are only copied into the snapshots when includeBody is true.
 func (c *Cache) Entries(limit int, includeBody bool) []Snapshot {
-	entries := c.store.Entries(limit, includeBody)
+	return c.preview(limit, "", includeBody, -1)
+}
+
+// Preview filters entries before decoding and limits the total uncompressed bytes.
+func (c *Cache) Preview(limit int, key string, budget int) []Snapshot {
+	return c.preview(limit, key, budget > 0, budget)
+}
+
+func (c *Cache) preview(limit int, key string, includeBody bool, budget int) []Snapshot {
+	scanLimit := limit
+	if key != "" {
+		scanLimit = 0
+	}
+	entries := c.store.Entries(scanLimit, false)
 	out := make([]Snapshot, 0, len(entries))
 	for _, entry := range entries {
-		if entry == nil {
+		if entry == nil || (key != "" && entry.key != key) {
 			continue
 		}
 		snapshot := Snapshot{
@@ -330,8 +401,13 @@ func (c *Cache) Entries(limit int, includeBody bool) []Snapshot {
 			Created:  entry.created,
 			Expires:  entry.expires,
 		}
-		if includeBody {
-			snapshot.Body = entry.body
+		if includeBody && (budget < 0 || entry.Size() <= budget) {
+			if budget >= 0 {
+				budget -= entry.Size()
+			}
+			if entry.packed == nil {
+				snapshot.Body = append([]byte(nil), entry.body...)
+			}
 			// The store hands back packed bodies as is, so the decode runs outside its lock.
 			if entry.packed != nil {
 				snapshot.Body, _ = zstdDecoder.DecodeAll(entry.packed, make([]byte, 0, entry.size))

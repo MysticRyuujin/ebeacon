@@ -50,7 +50,7 @@ The Web UI also includes a cache entry browser with exact-key filtering, on-dema
 - `network=<id>` filters to a single network.
 - `key=<cache-key>` filters to an exact cache key.
 - `limit=<n>` caps the number of returned entries, default `100`, max `500`.
-- `includeBody=true` includes cached response bodies as base64.
+- `includeBody=true` includes cached response bodies as base64. The response has a 1 MiB budget before base64 encoding. Larger entries show metadata only.
 
 `DELETE /webui/api/cache/entries` removes a specific cached entry. It requires both `network=<id>` and `key=<cache-key>` and returns JSON describing whether an entry was deleted.
 

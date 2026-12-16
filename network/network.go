@@ -577,6 +577,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Cache lookup (GET only).
 	var cacheKey string
+	var generation uint64
 	var cachePolicy interface{ TTL() time.Duration }
 	if n.cache != nil && r.Method == http.MethodGet {
 		if p := n.cache.Policy(r.Method, r.URL.Path); p != nil {
@@ -591,6 +592,9 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				n.writeBody(w, r, entry.Status(), entry.Headers(), entry.Body(), entry)
 				return
 			}
+			var finish func()
+			generation, finish = n.cache.BeginFill(cacheKey)
+			defer finish()
 			n.observeCacheByMethod(r.Method, apiPath, "miss")
 		} else {
 			n.observeCacheByMethod(r.Method, apiPath, "bypass_policy")
@@ -659,6 +663,9 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		dedupKey := dedupKey(n.id, r.Method, r.URL, bodyBytes, cacheScope, acceptBinary)
+		if generation != 0 {
+			dedupKey += ":" + strconv.FormatUint(generation, 10)
+		}
 
 		type muxResult struct {
 			resp *http.Response
@@ -840,7 +847,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		representationMatches(acceptBinary, resp.Header) {
 		ttl := n.effectiveCacheTTL(cachePolicy.TTL(), r.URL.Path)
 		entry = cacheOnce(func() *cache.Entry {
-			return n.cache.Set(cacheKey, resp.StatusCode, resp.Header, respBody, ttl)
+			return n.cache.SetIfCurrent(cacheKey, generation, resp.StatusCode, resp.Header, respBody, ttl)
 		})
 		// Only a packed entry adds a representation this response can reuse.
 		if entry.Packed() == nil {
@@ -940,32 +947,40 @@ func (n *Network) contentEncoding(r *http.Request, hdr http.Header, size int) st
 	if size <= 1024 || hdr.Get("Content-Encoding") != "" || representationMatches(true, hdr) {
 		return ""
 	}
-	accept := r.Header.Get("Accept-Encoding")
-	switch {
-	case n.zstdEnabled && acceptsEncoding(accept, "zstd"):
+	accept := strings.Join(r.Header.Values("Accept-Encoding"), ",")
+	var gzipQ, zstdQ float64
+	if n.gzipEnabled {
+		gzipQ = encodingQuality(accept, "gzip")
+	}
+	if n.zstdEnabled {
+		zstdQ = encodingQuality(accept, "zstd")
+	}
+	if zstdQ > 0 && zstdQ >= gzipQ {
 		return "zstd"
-	case n.gzipEnabled && acceptsEncoding(accept, "gzip"):
+	}
+	if gzipQ > 0 {
 		return "gzip"
 	}
 	return ""
 }
 
-// acceptsEncoding reports whether Accept-Encoding names coding with a nonzero
-// q-value. Wildcards do not count: a coding must be asked for by name.
-func acceptsEncoding(accept, coding string) bool {
+func encodingQuality(accept, coding string) float64 {
 	for part := range strings.SplitSeq(accept, ",") {
-		name, params, _ := strings.Cut(part, ";")
+		name, params, hasParams := strings.Cut(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(name), coding) {
 			continue
 		}
-		if v, ok := strings.CutPrefix(strings.TrimSpace(params), "q="); ok {
-			if q, err := strconv.ParseFloat(v, 64); err == nil && q <= 0 {
-				return false
-			}
+		if !hasParams {
+			return 1
 		}
-		return true
+		k, v, _ := strings.Cut(params, "=")
+		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if strings.EqualFold(strings.TrimSpace(k), "q") && err == nil && q > 0 && q <= 1 {
+			return q
+		}
+		return 0
 	}
-	return false
+	return 0
 }
 
 func writeZstd(w io.Writer, body []byte) {
@@ -1865,8 +1880,12 @@ func (n *Network) forward(ctx context.Context, u *upstream.Upstream, r *http.Req
 	}
 
 	// Request gzip from upstream if enabled and not SSE
-	if n.gzipEnabled && !isEventStream(r) {
-		req.Header.Set("Accept-Encoding", "gzip")
+	if !isEventStream(r) {
+		encoding := "identity"
+		if n.gzipEnabled {
+			encoding = "gzip"
+		}
+		req.Header.Set("Accept-Encoding", encoding)
 	}
 
 	// Append the immediate peer to the XFF chain, per convention. Appending
