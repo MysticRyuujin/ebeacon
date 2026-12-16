@@ -200,15 +200,17 @@ var peersCacheQueryPathRe = regexp.MustCompile(`^/eth/v\d+/node/peers$`)
 
 // Network handles all proxying for a single beacon chain network.
 type Network struct {
-	id       string
-	cfg      *config.NetworkConfig
-	failsafe config.FailsafeConfig
-	rl       config.RateLimitingConfig
-	pool     *upstream.Pool
-	cache    *cache.Cache // nil if caching disabled
-	relay    *SSERelay
-	sessions *SessionManager  // nil if rate-limiting + stickiness both disabled
-	routing  *compiledRouting // nil if no clientRoutes / routeRules
+	Snapshots        *SnapshotLimiter
+	snapshotSpoolDir string
+	id               string
+	cfg              *config.NetworkConfig
+	failsafe         config.FailsafeConfig
+	rl               config.RateLimitingConfig
+	pool             *upstream.Pool
+	cache            *cache.Cache // nil if caching disabled
+	relay            *SSERelay
+	sessions         *SessionManager  // nil if rate-limiting + stickiness both disabled
+	routing          *compiledRouting // nil if no clientRoutes / routeRules
 
 	blocked []*regexp.Regexp
 
@@ -301,6 +303,7 @@ func New(cfg *config.NetworkConfig, globalCfg *config.Config) (*Network, error) 
 		gzipEnabled:      globalCfg.Server.GzipEnabled(),
 		maxResponseBytes: globalCfg.Server.MaxResponseBodyBytes,
 		maxTimeout:       globalCfg.Server.MaxTimeout,
+		snapshotSpoolDir: globalCfg.Server.SnapshotSpoolDir,
 	}
 
 	cr, err := compileRouting(&cfg.Routing)
@@ -605,6 +608,23 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Determine effective failsafe for this request (per-method overrides).
 	fs := n.effectiveFailsafe(r.Method, r.URL.Path)
+	snapshot := isSnapshot(r.Method, r.URL.Path, r.URL.RawQuery, bodyBytes)
+	readBody := func(resp *http.Response) ([]byte, error) {
+		if snapshot && n.snapshotSpoolDir != "" && resp.StatusCode == http.StatusOK {
+			return readSnapshot(resp, n.maxResponseBytes, n.snapshotSpoolDir)
+		}
+		return readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+	}
+	spoolFailure := func(err error) {
+		slog.Error("snapshot spool failed", "network", n.id, "err", err)
+		metricSpoolFailures.WithLabelValues(n.id, r.Method).Inc()
+		n.reqTotal.WithLabelValues("none", "error").Inc()
+		n.logFailure(r, bodyBytes, apiPath, "", http.StatusInternalServerError, nil, nil, err, time.Since(start), "snapshot_spool_error", "", 0)
+		reject(http.StatusInternalServerError, "snapshot storage unavailable")
+	}
+	if snapshot && n.Snapshots != nil {
+		fs.Hedge = nil
+	}
 
 	// Request multiplexing: deduplicate identical concurrent GET/HEAD requests.
 	var resp *http.Response
@@ -618,6 +638,7 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// multiplexed path settles inside the leader closure instead, so cbTok
 	// stays zero (a no-op) for those callers.
 	var cbTok upstream.CBToken
+	var releaseSnapshot func()
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		dedupKey := dedupKey(n.id, r.Method, r.URL, bodyBytes, cacheScope, acceptBinary)
@@ -646,12 +667,22 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// backstops the case where no failsafe timeout is configured.
 			execCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), n.maxTimeout)
 			defer cancel()
+			if snapshot && n.Snapshots != nil {
+				if !n.Snapshots.acquire(execCtx) {
+					return nil, errSnapshotBusy
+				}
+				defer n.Snapshots.release()
+			}
 			resp, u, tok, err := n.executeFS(execCtx, r, bodyBytes, preferID, requiredSelector, fs, apiPath)
 			if err != nil {
 				return nil, err
 			}
-			body, err := readAndFinalizeResponseBody(resp, n.maxResponseBytes)
-			resp.Body.Close() //nolint:errcheck
+			defer resp.Body.Close() //nolint:errcheck
+			body, err := readBody(resp)
+			if errors.Is(err, errSpool) {
+				tok.Release()
+				return nil, err
+			}
 			if err != nil {
 				tok.Failure()
 				return nil, fmt.Errorf("read upstream response body: %w", err)
@@ -691,10 +722,29 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			execErr = fmt.Errorf("multiplexed request failed")
 		}
 	} else {
-		resp, u, cbTok, execErr = n.executeFS(r.Context(), r, bodyBytes, preferID, requiredSelector, fs, apiPath)
+		if snapshot && n.Snapshots != nil {
+			if !n.Snapshots.acquire(r.Context()) {
+				execErr = errSnapshotBusy
+			} else {
+				releaseSnapshot = sync.OnceFunc(n.Snapshots.release)
+				defer releaseSnapshot()
+			}
+		}
+		if execErr == nil {
+			resp, u, cbTok, execErr = n.executeFS(r.Context(), r, bodyBytes, preferID, requiredSelector, fs, apiPath)
+		}
 	}
 
 	if execErr != nil {
+		if errors.Is(execErr, errSpool) {
+			spoolFailure(execErr)
+			return
+		}
+		if errors.Is(execErr, errSnapshotBusy) {
+			w.Header().Set("Retry-After", "2")
+			reject(http.StatusServiceUnavailable, "snapshot capacity exhausted")
+			return
+		}
 		var selectedErr *selectedUpstreamUnavailableError
 		if errors.As(execErr, &selectedErr) {
 			slog.Warn("selected upstream unavailable",
@@ -725,7 +775,15 @@ func (n *Network) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var err error
 	if !bodyBuffered {
-		respBody, err = readAndFinalizeResponseBody(resp, n.maxResponseBytes)
+		respBody, err = readBody(resp)
+		if releaseSnapshot != nil {
+			releaseSnapshot()
+		}
+		if errors.Is(err, errSpool) {
+			cbTok.Release()
+			spoolFailure(err)
+			return
+		}
 	}
 	if err != nil {
 		slog.Error("failed to read upstream response body",
@@ -803,7 +861,8 @@ func (n *Network) writeBody(w http.ResponseWriter, r *http.Request, status int, 
 	w.Header().Set("Content-Encoding", "gzip")
 	w.Header().Del("Content-Length")
 	w.WriteHeader(status)
-	if entry != nil {
+	// A second retained representation would escape the configured byte budget.
+	if entry != nil && n.cfg.Cache.MaxBytes == 0 && n.cfg.Cache.MaxEntryBytes == 0 {
 		w.Write(entry.GzipBody(gzipBytes)) //nolint:errcheck
 		return
 	}

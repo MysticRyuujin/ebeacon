@@ -9,6 +9,12 @@ server:
   # Large beacon states can approach 1 GiB as JSON; the cap bounds memory
   # against oversized or decompression-bomb responses. Default 2 GiB.
   # maxResponseBodyBytes: 2147483648
+  # Shared across networks for validator snapshots and debug state GETs.
+  # Zero concurrency leaves the limiter off. Zero wait rejects immediately.
+  # maxConcurrentSnapshots: 1
+  # snapshotQueueTimeout: 5s
+  # Optional writable disk directory for one temporary file per snapshot.
+  # snapshotSpoolDir: /data
   # CIDRs/IPs whose X-Forwarded-For / X-Real-IP headers are honored for
   # client identification (per-IP rate limiting, sticky sessions). WARNING:
   # when unset, forwarding headers are trusted from ANY peer — a client
@@ -319,6 +325,10 @@ networks:
 
     cache:
       enabled: true
+      # Optional memory cache limits per network. Zero disables each limit.
+      # Either limit streams gzip on hits to avoid retaining compressed copies.
+      # maxBytes: 268435456
+      # maxEntryBytes: 33554432
       maxSize: 4096     # max entries (LRU eviction)
       driver: memory    # memory | redis
       # redis:

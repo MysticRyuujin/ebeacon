@@ -237,3 +237,44 @@ func TestMemoryStore_PromoteIfSweepsExpired(t *testing.T) {
 		t.Fatalf("Len after PromoteIf = %d, want 1 (expired entry swept)", got)
 	}
 }
+
+func TestMemoryByteLimits(t *testing.T) {
+	c, err := New(netLabel(t), config.CacheConfig{MaxBytes: 10, MaxEntryBytes: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := c.store.(*MemoryStore)
+	put := func(k string, size int) { c.Set(k, 200, nil, make([]byte, 1, size), 0) }
+	put("a", 4)
+	put("b", 5)
+	c.Get("a")
+	put("c", 6)
+	if c.Get("b") != nil || m.used != 10 || m.Len() != 2 {
+		t.Fatal("wrong LRU eviction")
+	}
+	put("c", 7)
+	if c.Get("c") != nil || m.used != 4 {
+		t.Fatal("oversize replacement")
+	}
+	m.maxEntryBytes = 0
+	put("big", 11)
+	if m.rejected != 2 || m.used != 4 {
+		t.Fatalf("rejected=%d bytes=%d", m.rejected, m.used)
+	}
+	put("a", 2)
+	if m.used != 2 {
+		t.Fatal("replacement double counted")
+	}
+	c.Delete("a")
+	if m.used != 0 {
+		t.Fatal("delete did not release bytes")
+	}
+	for _, sweep := range []func(){func() { m.Keys() }, func() { m.Entries(10, false) }, func() { m.Get("x") }, func() { m.PromoteIf(func(string) bool { return true }) }} {
+		c.Set("x", 200, nil, make([]byte, 5), time.Nanosecond)
+		time.Sleep(time.Millisecond)
+		sweep()
+		if m.used != 0 {
+			t.Fatal("expiry did not release bytes")
+		}
+	}
+}

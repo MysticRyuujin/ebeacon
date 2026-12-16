@@ -8,10 +8,12 @@ import (
 
 // MemoryStore is an in-memory LRU cache with TTL expiration.
 type MemoryStore struct {
-	mu      sync.Mutex
-	items   map[string]*list.Element
-	lru     *list.List
-	maxSize int
+	mu                            sync.Mutex
+	items                         map[string]*list.Element
+	lru                           *list.List
+	maxSize                       int
+	maxBytes, maxEntryBytes, used int64
+	rejected                      uint64
 }
 
 // NewMemoryStore creates a MemoryStore with the given max entry count.
@@ -37,8 +39,7 @@ func (m *MemoryStore) Get(key string) (*Entry, bool) {
 
 	e := el.Value.(*Entry)
 	if !e.expires.IsZero() && time.Now().After(e.expires) {
-		m.lru.Remove(el)
-		delete(m.items, key)
+		m.remove(el)
 		return nil, false
 	}
 
@@ -50,32 +51,34 @@ func (m *MemoryStore) Set(key string, entry *Entry, ttl time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if el, ok := m.items[key]; ok {
-		m.lru.MoveToFront(el)
-		el.Value = entry
+	if el := m.items[key]; el != nil {
+		m.remove(el)
+	}
+	size := int64(cap(entry.body))
+	if (m.maxEntryBytes > 0 && size > m.maxEntryBytes) || (m.maxBytes > 0 && size > m.maxBytes) {
+		m.rejected++
 		return
 	}
-
-	for m.lru.Len() >= m.maxSize {
-		tail := m.lru.Back()
-		if tail == nil {
-			break
-		}
-		old := tail.Value.(*Entry)
-		m.lru.Remove(tail)
-		delete(m.items, old.key)
+	for m.lru.Len() >= m.maxSize || (m.maxBytes > 0 && size > m.maxBytes-m.used) {
+		m.remove(m.lru.Back())
 	}
-
+	m.used += size
 	el := m.lru.PushFront(entry)
 	m.items[key] = el
+}
+
+func (m *MemoryStore) remove(el *list.Element) {
+	e := el.Value.(*Entry)
+	m.used -= int64(cap(e.body))
+	m.lru.Remove(el)
+	delete(m.items, e.key)
 }
 
 func (m *MemoryStore) Delete(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if el, ok := m.items[key]; ok {
-		m.lru.Remove(el)
-		delete(m.items, key)
+		m.remove(el)
 	}
 }
 
@@ -92,8 +95,7 @@ func (m *MemoryStore) PromoteIf(fn func(key string) bool) int {
 		switch {
 		case e.expires.IsZero():
 		case now.After(e.expires):
-			m.lru.Remove(el)
-			delete(m.items, e.key)
+			m.remove(el)
 		case fn(e.key):
 			e.expires = time.Time{}
 			n++
@@ -113,8 +115,7 @@ func (m *MemoryStore) Entries(limit int, includeBody bool) []*Entry {
 		next := el.Next()
 		entry := el.Value.(*Entry)
 		if !entry.expires.IsZero() && now.After(entry.expires) {
-			m.lru.Remove(el)
-			delete(m.items, entry.key)
+			m.remove(el)
 			el = next
 			continue
 		}
@@ -137,8 +138,7 @@ func (m *MemoryStore) Keys() []string {
 		next := el.Next()
 		entry := el.Value.(*Entry)
 		if !entry.expires.IsZero() && now.After(entry.expires) {
-			m.lru.Remove(el)
-			delete(m.items, entry.key)
+			m.remove(el)
 			el = next
 			continue
 		}

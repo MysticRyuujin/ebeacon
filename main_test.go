@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -34,5 +35,20 @@ func TestMetricsHandlerFor_DisablesCompression(t *testing.T) {
 	}
 	if body := rec.Body.String(); !strings.Contains(body, "ebeacon_metrics_handler_test") {
 		t.Fatalf("response body missing test metric: %q", body)
+	}
+}
+
+func TestCheckSnapshotSpool(t *testing.T) {
+	dir := t.TempDir()
+	for _, s := range []string{"", dir} {
+		if err := checkSnapshotSpool(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkSnapshotSpool(dir + "/missing"); err == nil {
+		t.Fatal("missing directory accepted")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) > 0 {
+		t.Fatalf("probe cleanup: %v %v", files, err)
 	}
 }

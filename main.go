@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,19 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+func checkSnapshotSpool(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	f, err := os.CreateTemp(dir, "ebeacon-check-*")
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write([]byte{0})
+	closeErr := f.Close()
+	return errors.Join(writeErr, closeErr, os.Remove(f.Name()))
+}
+
 func main() {
 	configPath := flag.String("config", "ebeacon.yaml", "path to config file")
 	flag.Parse()
@@ -33,6 +47,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := checkSnapshotSpool(cfg.Server.SnapshotSpoolDir); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid server.snapshotSpoolDir: %v\n", err)
+		os.Exit(1)
+	}
 	setupLogging(cfg.LogLevel)
 	cfg.WarnIgnoredFailsafe()
 	if err := networkpkg.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
@@ -98,6 +116,7 @@ func main() {
 	// Collect all networks for the status API
 	allNetworks := make(map[string]*networkpkg.Network)
 	networks := make(map[string]*networkpkg.Network, len(cfg.Networks))
+	snapshots := networkpkg.NewSnapshotLimiter(cfg.Server)
 	for i := range cfg.Networks {
 		n, err := networkpkg.New(&cfg.Networks[i], cfg)
 		if err != nil {
@@ -108,6 +127,7 @@ func main() {
 			n.Pool().SetSharedState(sharedState)
 			n.Pool().StartStateSync() // seed finalized epoch before health monitoring starts
 		}
+		n.Snapshots = snapshots
 		n.Start(ctx)
 		networks[cfg.Networks[i].ID] = n
 		allNetworks[cfg.Networks[i].ID] = n
